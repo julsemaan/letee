@@ -155,6 +155,21 @@ class AgentsInstallTest(unittest.TestCase):
         self.assertEqual(lines[-1], "opencode: already installed")
         self.assertEqual(json.loads(self.opencode_config.read_text())["plugin"], ["other", agents.OPENCODE_PLUGIN])
 
+    def assert_opencode_entry_recognized(self, entry):
+        self.on_path = {"opencode"}
+        self.opencode_config.parent.mkdir(parents=True)
+        original = json.dumps({"plugin": [entry]})
+        self.opencode_config.write_text(original)
+        _, lines = self.install()
+        self.assertEqual(lines[-1], "opencode: already installed")
+        self.assertEqual(self.opencode_config.read_text(), original)
+
+    def test_opencode_recognizes_versioned_entry(self):
+        self.assert_opencode_entry_recognized(f"{agents.OPENCODE_PLUGIN}@0.1.35")
+
+    def test_opencode_recognizes_entry_with_options(self):
+        self.assert_opencode_entry_recognized([agents.OPENCODE_PLUGIN, {"x": 1}])
+
     def test_opencode_leaves_invalid_json_alone(self):
         self.on_path = {"opencode"}
         self.opencode_config.parent.mkdir(parents=True)

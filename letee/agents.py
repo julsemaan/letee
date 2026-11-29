@@ -83,6 +83,11 @@ def _pi_listed(output: str) -> bool:
     return any(entry == PI_PACKAGE or entry.startswith(f"{PI_PACKAGE}@") for entry in entries)
 
 
+def _opencode_listed(entry: str | list) -> bool:
+    specifier = entry[0] if isinstance(entry, list) else entry
+    return specifier == OPENCODE_PLUGIN or specifier.startswith(f"{OPENCODE_PLUGIN}@")
+
+
 class OpenCodeAgent(Agent):
     """OpenCode installs plugins listed in its global config on start."""
 
@@ -116,7 +121,7 @@ class OpenCodeAgent(Agent):
             _, config = self._load()
         except InstallError:
             return False
-        return OPENCODE_PLUGIN in config.get("plugin", [])
+        return any(_opencode_listed(entry) for entry in config.get("plugin", []))
 
     def install(self) -> None:
         path, config = self._load()
