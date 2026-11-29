@@ -1698,6 +1698,113 @@ class DiscoveryPollerTest(unittest.TestCase):
         self.assertEqual(killpg.call_args_list, [call(104, signal.SIGTERM), call(104, signal.SIGKILL)])
         self.assertTrue(stale.communicated)
 
+    def test_set_hosts_adds_host_polled_on_next_tick(self):
+        process = FakeProcess(pid=106)
+        popen = Mock(return_value=process)
+        poller = self.make_poller([], popen=popen, clock=Mock(return_value=10))
+        poller.tick()
+
+        poller.set_hosts(["dev"])
+
+        self.assertEqual(poller.hosts, ("dev",))
+        self.assertEqual(poller.snapshot.remotes, {"dev": None})
+        poller.tick()
+        popen.assert_called_once()
+        self.assertIn("dev", poller._active)
+        with patch("letee.discovery.os.killpg"):
+            poller.close()
+
+    def test_set_hosts_removes_host_and_stops_its_request(self):
+        process = FakeProcess(pid=107)
+        poller = self.make_poller(["dev", "prod"], popen=Mock(return_value=process), clock=Mock(return_value=0))
+        poller.tick()
+        self.assertIn("dev", poller._active)
+
+        with patch("letee.discovery.os.killpg") as killpg:
+            poller.set_hosts(["prod"])
+
+        self.assertIn(call(107, signal.SIGTERM), killpg.call_args_list)
+        self.assertTrue(process.communicated)
+        self.assertEqual(list(poller.snapshot.remotes), ["prod"])
+        for state in (poller._active, poller._next, poller._retry_delay, poller._timeout_factor, poller._poll_states):
+            self.assertNotIn("dev", state)
+        with patch("letee.discovery.os.killpg"):
+            poller.close()
+
+    def test_set_hosts_stops_removed_host_tmux_path_lookup(self):
+        process = FakeProcess()
+        spawned = threading.Event()
+        release = threading.Event()
+
+        def resolve(host, *, on_spawn, **timeouts):
+            on_spawn(process)
+            spawned.set()
+            release.wait(5)
+            return "/usr/bin/tmux"
+
+        with patch("letee.sessions.cached_remote_tmux", return_value=None), \
+                patch("letee.sessions.remote_tmux", side_effect=resolve):
+            poller = self.make_poller(["dev"], popen=Mock())
+            poller.tick()
+            self.assertTrue(spawned.wait(5))
+            future = poller._resolving["dev"]
+            poller.set_hosts([])
+            release.set()
+            future.result(timeout=5)
+            poller.tick()
+        self.assertTrue(process.terminated)
+        self.assertEqual((poller._resolving, poller._resolver_processes, poller.snapshot.remotes), ({}, {}, {}))
+        poller.close()
+
+    def test_set_hosts_stops_resolver_registered_after_removal(self):
+        process = FakeProcess()
+        poller = self.make_poller(["dev"], popen=Mock())
+        poller.set_hosts([])
+
+        poller._register_resolver("dev", process)
+
+        self.assertTrue(process.terminated)
+        self.assertEqual(poller._resolver_processes, {})
+        poller.close()
+
+    def test_set_hosts_resets_removed_active_remote_host(self):
+        poller = self.make_poller(["dev"], popen=Mock(return_value=FakeProcess(pid=108)), clock=Mock(return_value=0))
+        poller.tick("dev")
+        self.assertEqual(poller._active_remote_host, "dev")
+
+        with patch("letee.discovery.os.killpg"):
+            poller.set_hosts([])
+            poller.tick("dev")
+
+        self.assertIsNone(poller._active_remote_host)
+        poller.close()
+
+    def test_set_hosts_with_unchanged_list_is_a_noop(self):
+        process = FakeProcess(pid=109)
+        poller = self.make_poller(["dev"], popen=Mock(return_value=process), clock=Mock(return_value=0))
+        poller.tick()
+        remotes = poller.remotes
+
+        with patch("letee.discovery.diagnostics.log") as log:
+            poller.set_hosts(["dev"])
+
+        log.assert_not_called()
+        self.assertIs(poller.remotes, remotes)
+        self.assertIn("dev", poller._active)
+        self.assertFalse(process.terminated)
+        with patch("letee.discovery.os.killpg"):
+            poller.close()
+
+    def test_set_hosts_logs_change_counts(self):
+        poller = self.make_poller(["dev"], popen=Mock())
+
+        with patch("letee.discovery.diagnostics.log") as log:
+            poller.set_hosts(["prod", "stage"])
+
+        log.assert_called_with("discovery.hosts_changed", added_count=2, removed_count=1, host_count=2)
+        self.assertEqual(list(poller.snapshot.remotes), ["prod", "stage"])
+        poller.close()
+
     def test_close_terminates_and_reaps_active_process(self):
         process = FakeProcess(pid=105)
         poller = self.make_poller(["dev"], popen=Mock(return_value=process), clock=Mock(return_value=0))

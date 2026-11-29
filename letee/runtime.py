@@ -19,6 +19,8 @@ from .workspace import Workspace, workspace_from_json, workspace_to_json
 
 STATUS_POLL_INTERVAL = 0.1
 WORKSPACE_OPTION = "@letee_workspace"
+# Worker commands: ("discard", Target), ("refresh", None) or ("set_hosts", hosts).
+StatusCommand = tuple[str, Target | tuple[str, ...] | None]
 
 
 @dataclass(frozen=True)
@@ -71,7 +73,7 @@ class StatusPoller:
         self._poller = poller
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="letee-status")
         self._future: Future[StatusResult] | None = None
-        self._commands: list[tuple[str, Target | None]] = []
+        self._commands: list[StatusCommand] = []
         self._next_poll = 0.0
         self.status_sampled = False
         self.snapshot = poller.snapshot
@@ -106,7 +108,7 @@ class StatusPoller:
 
     def _sample(
         self,
-        commands: tuple[tuple[str, Target | None], ...],
+        commands: tuple[StatusCommand, ...],
         generation: int,
         state: StatusPollState | None = None,
     ) -> StatusResult:
@@ -120,11 +122,7 @@ class StatusPoller:
         sampled = False
         attachment_failure = None
         try:
-            for command, target in commands:
-                if command == "discard" and target is not None:
-                    self._poller.discard(target)
-                elif command == "refresh":
-                    self._poller.refresh()
+            self._apply_commands(commands)
             status = cockpit.status_snapshot()
             if status is None:
                 raise SystemExit("invalid cockpit status snapshot")
@@ -162,9 +160,19 @@ class StatusPoller:
             attachment_failure,
         )
 
+    def _apply_commands(self, commands: tuple[StatusCommand, ...]) -> None:
+        """Apply queued commands on the worker thread, which owns the discovery poller."""
+        for command, payload in commands:
+            if command == "discard" and isinstance(payload, Target):
+                self._poller.discard(payload)
+            elif command == "refresh":
+                self._poller.refresh()
+            elif command == "set_hosts" and isinstance(payload, tuple):
+                self._poller.set_hosts(payload)
+
     def _run_sample(
         self,
-        commands: tuple[tuple[str, Target | None], ...],
+        commands: tuple[StatusCommand, ...],
         generation: int,
         state: StatusPollState,
         trace: dict[str, object],
@@ -336,6 +344,11 @@ class StatusPoller:
     def discard(self, target: Target) -> None:
         diagnostics.log("status_discard_requested", target=target.format(), generation=self._generation)
         self._commands.append(("discard", target))
+        self._next_poll = 0.0
+
+    def set_hosts(self, hosts: tuple[str, ...]) -> None:
+        diagnostics.log("status_set_hosts_requested", host_count=len(hosts), generation=self._generation)
+        self._commands.append(("set_hosts", hosts))
         self._next_poll = 0.0
 
     def close(self) -> None:

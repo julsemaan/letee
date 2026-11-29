@@ -105,7 +105,7 @@ For keyboard enthusiasts, these are the default keys.
 
 ### Add session
 
-`C-s +` opens the Add session screen. With one location available it opens the session search directly, otherwise pick a location first. Typing searches every discovered session on that host, including tracked sessions. Press `Enter` on a tracked match to switch to it, an untracked match to track and open it, or the `＋` row to create and track a new session.
+`C-s +` opens the Add session screen. Pick a location first, or choose `add host` to add an SSH alias or `user@host` without restarting. Typing searches every discovered session on that host, including tracked sessions. Press `Enter` on a tracked match to switch to it, an untracked match to track and open it, or the `＋` row to create and track a new session.
 
 ### Open selection
 

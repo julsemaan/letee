@@ -66,6 +66,20 @@ class StatusPollerTests(unittest.TestCase):
             poller.observe(runtime.RuntimeUpdate("switch", target, automatic=True))
             self.assertIsNone(poller.attachment_failure)
 
+    def test_set_hosts_is_queued_and_applied_on_the_worker(self):
+        discovery = Mock(snapshot=SessionSnapshot(SourceSnapshot(True, (), frozenset()), {}))
+        poller = runtime.StatusPoller(discovery, None)
+        self.addCleanup(poller.close)
+
+        poller.set_hosts(("dev",))
+
+        discovery.set_hosts.assert_not_called()
+        self.assertEqual(poller._commands, [("set_hosts", ("dev",))])
+        with patch.object(runtime.cockpit, "status_snapshot", return_value=None):
+            poller.tick(0)
+            wait_for(lambda: poller._future.done())
+        discovery.set_hosts.assert_called_once_with(("dev",))
+
     def test_observe_uses_explicit_updates(self):
         discovery = Mock(snapshot=SessionSnapshot(SourceSnapshot(True, (), frozenset()), {}))
         target = Target("local", "work")

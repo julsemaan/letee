@@ -47,7 +47,7 @@ The `LETEE_CONFIG_DIR` environment variable can override `~/.config/letee` when 
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `hosts` | `[]` | List of SSH aliases to discover. |
+| `hosts` | `[]` | List of SSH aliases or `user@host` entries to discover. |
 | `prefix` | `"C-s"` | Outer tmux prefix. It must be one non-empty, printable, whitespace-free tmux key token, such as `C-s`, `C-g`, or `F1`. |
 | `sidebar_width` | `40` | Expanded sidebar width in columns. It must be an integer of at least eight in compact mode, including when `sidebar_collapse_mode` is omitted. Hidden mode accepts any positive integer. |
 | `sidebar_collapse_mode` | `"compact"` | `"compact"` makes the toggle switch between expanded and a fixed five-column strip. `"hidden"` retains expanded/hidden toggling by zooming the right pane. |
@@ -57,7 +57,7 @@ The `LETEE_CONFIG_DIR` environment variable can override `~/.config/letee` when 
 | `tmux_config_overlay` | `true` | Sources letee's tmux settings on managed local and remote tmux servers. |
 | `session_restore` | `true` | Saves `letee.inner` sessions and restores them after a restart. See [restore after a restart](https://github.com/julsemaan/letee/blob/main/docs/usage.md#restore-after-a-restart). The local cockpit's setting applies to remote hosts too. |
 
-`agent_panel_resize_step` affects the current sidebar process only. With the default, `[` and `]` change the Agents share from `40%` to `45%` to `50%`. Rerun `letee` after changing configuration.
+`agent_panel_resize_step` affects the current sidebar process only. With the default, `[` and `]` change the Agents share from `40%` to `45%` to `50%`. Rerun `letee` after changing configuration other than `hosts`.
 
 Configuration, hosts, prefix, dimensions, timeout, and SSH settings are shared by named cockpits. Tracked sessions, their order, active target, alerts, and cockpit panes are isolated per outer server. See the [usage reference](https://github.com/julsemaan/letee/blob/main/docs/usage.md) for the server and persistence model.
 
@@ -176,13 +176,15 @@ Bindings load once at startup. After editing `~/.config/letee/config.toml`, reru
 
 ## Remote hosts
 
-`hosts` contains SSH aliases only. Keep host-specific users, ports, keys, proxies, IPv6, and other connection settings in `~/.ssh/config`.
+`hosts` contains SSH aliases or `user@host` entries. Keep ports, keys, proxies, IPv6, and other connection settings in `~/.ssh/config`. Letee compares hosts as written, so `dev` and `julien@dev` are separate hosts, and listing the same login twice shows its sessions twice.
 
 For example:
 
 ```toml
 hosts = ["my-remote-machine"]
 ```
+
+Changes to `hosts` apply while letee runs, whether you edit the file or use `add host` and `r` in the Add session picker. In-app edits keep the file's comments and layout. Hosts added at runtime skip the interactive SSH check that runs at startup, so their key must already be in the SSH agent or work without a passphrase. Otherwise the host shows `auth failed`; load the key with `ssh-add` or restart letee. Tracked sessions on a removed host stay tracked and show as unavailable until you add the host back.
 
 By default, letee makes OpenSSH reuse one authenticated transport per host with `ControlMaster=auto`, `ControlPersist=10m`, and `ControlPath=~/.ssh/letee-%C`. Later discovery polls, switches, creates, and kills avoid repeating TCP setup, key exchange, and authentication. Control sockets remain for 10 minutes after the last use. Before SSH preparation or discovery on a fresh cockpit startup, letee closes its managed masters for configured hosts. This also happens on non-TTY starts. Missing masters are normal; other reset failures produce a warning and startup continues.
 
@@ -204,13 +206,11 @@ persistent_ssh = false
 
 SSH configuration still applies, so this opt-out does not disable multiplexing configured there. It also skips letee's startup master reset.
 
-Host names must match:
+Hosts take an optional `user@` prefix. The user and the host must each match the pattern below and must not start with `-`. The whole entry is at most 64 characters.
 
 ```text
-[A-Za-z0-9_.-]{1,64}
+[A-Za-z0-9_.-]+
 ```
-
-SSH hosts must not start with `-`.
 
 ## Tmux configuration overlay
 

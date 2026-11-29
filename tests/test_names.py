@@ -60,6 +60,18 @@ class SessionNameTest(unittest.TestCase):
             self.assertEqual(names.parse_target(text).format(), text)
         self.assertEqual(names.validate_host("dev.example"), "dev.example")
 
+    def test_hosts_accept_one_optional_user_prefix(self):
+        for value in ("julien@example.com", "a_b@dev.example", "dev.example"):
+            with self.subTest(value=value):
+                self.assertEqual(names.validate_host(value), value)
+        long_host = "u@" + "h" * 63
+        for value in ("@dev", "julien@", "a@b@c", "-x@dev", "julien@-dev", "bad host", long_host):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(SystemExit, rf"Invalid host: {value!r}"):
+                    names.validate_host(value)
+        text = "ssh:julien@example.com:work"
+        self.assertEqual(names.parse_target(text).format(), text)
+
 
 class ServerNameTest(unittest.TestCase):
     def test_default_and_named_servers_map_to_private_outer_socket_names(self):
