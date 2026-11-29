@@ -4,14 +4,14 @@ requires-python = ">=3.11"
 
 [[package]]
 name = "agent-status"
-version = "0.1.34"
+version = "0.1.36"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "rich" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a7/0a/8c2f8ae204f19e0f05c84fafaa5ba8d4ae9e7dc1ff8d210aa178b2a839f3/agent_status-0.1.34.tar.gz", hash = "sha256:21921ac97a35fbccc7fbef10286af7c67bf4cced3bb225d8f14f84c435350233", size = 22185, upload-time = "2026-11-19T02:11:28.833Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/72/44/35bb47626aa6622ad2d5c24b3f3f26a5dc1976113ced2be8c6bebf1c26e5/agent_status-0.1.36.tar.gz", hash = "sha256:5838d856e4f75aaa4266092e489d7eb950fe7c34ab77b98a96114bfc33274c4b", size = 23427, upload-time = "2026-11-29T02:36:02.915Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ea/a3/9f11c0bc7f881b17bf9962b3e0e29c3dfb93f99068de11bf97856c5f995f/agent_status-0.1.34-py3-none-any.whl", hash = "sha256:abeb58e85c2bdcf8ee7c3683f72f45a70ca95915d5399cb4240320a95af97757", size = 14877, upload-time = "2026-11-19T02:11:27.424Z" },
+    { url = "https://files.pythonhosted.org/packages/88/e5/9c7795fac3093dc3bc9ccc34fcf93449543d314580885c4f2e0e2ec863e6/agent_status-0.1.36-py3-none-any.whl", hash = "sha256:9a2365bd7ea81ddbcabc8ae0222b8ac7457d39de07e81290d1041ebd85379d1b", size = 15191, upload-time = "2026-11-29T02:36:01.839Z" },
 ]
 
 [[package]]
