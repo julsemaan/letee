@@ -158,6 +158,17 @@ class AgentsInstallTest(unittest.TestCase):
         self.assertIn(agents.OPENCODE_PLUGIN, lines[-1])
         self.assertEqual(self.opencode_config.read_text(), "{ // comment\n}")
 
+    def test_opencode_unreadable_config_reports_failure_and_continues(self):
+        self.on_path = {"pi", "opencode"}
+        self.respond(PI_LIST, "")
+        self.opencode_config.parent.mkdir(parents=True)
+        self.opencode_config.write_text("{}")
+        with patch.object(agents.Path, "read_text", side_effect=PermissionError("permission denied")):
+            code, lines = self.install()
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[2], "pi: installed")
+        self.assertEqual(lines[3], "opencode: failed: permission denied")
+
     def test_opencode_leaves_jsonc_config_alone(self):
         self.on_path = {"opencode"}
         jsonc = self.opencode_config.with_suffix(".jsonc")

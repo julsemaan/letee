@@ -164,9 +164,9 @@ def _install_one(agent: Agent) -> tuple[str, bool]:
     """Install the plugin into one agent. Returns its status line and whether it failed."""
     if shutil.which(agent.executable) is None:
         return "not found, skipped", False
-    if agent.installed():
-        return "already installed", False
     try:
+        if agent.installed():
+            return "already installed", False
         agent.install()
     except (InstallError, OSError) as error:
         return f"failed: {error}", True
