@@ -4383,6 +4383,14 @@ class AddRunLoopTest(OperationTestCase):
         self.assertIn("letee / Add host", text)
         self.assertIn("added host dev", text)
 
+    def test_add_host_accepts_user_at_host(self):
+        self._run_add_flow(
+            [curses.KEY_F11, curses.KEY_DOWN, curses.KEY_ENTER, *map(ord, "julien@dev"), curses.KEY_ENTER, STOP],
+            snapshot(local=("work",)),
+        )
+
+        self.assertEqual(config.load_hosts(), ["julien@dev"])
+
     def test_invalid_or_duplicate_host_keeps_input_open_with_status(self):
         config.ensure_config()
         config.add_host("dev")

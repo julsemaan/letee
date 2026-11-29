@@ -47,7 +47,7 @@ The `LETEE_CONFIG_DIR` environment variable can override `~/.config/letee` when 
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `hosts` | `[]` | List of SSH aliases to discover. |
+| `hosts` | `[]` | List of SSH aliases or `user@host` entries to discover. |
 | `prefix` | `"C-s"` | Outer tmux prefix. It must be one non-empty, printable, whitespace-free tmux key token, such as `C-s`, `C-g`, or `F1`. |
 | `sidebar_width` | `40` | Expanded sidebar width in columns. It must be an integer of at least eight in compact mode, including when `sidebar_collapse_mode` is omitted. Hidden mode accepts any positive integer. |
 | `sidebar_collapse_mode` | `"compact"` | `"compact"` makes the toggle switch between expanded and a fixed five-column strip. `"hidden"` retains expanded/hidden toggling by zooming the right pane. |
@@ -176,7 +176,7 @@ Bindings load once at startup. After editing `~/.config/letee/config.toml`, reru
 
 ## Remote hosts
 
-`hosts` contains SSH aliases only. Keep host-specific users, ports, keys, proxies, IPv6, and other connection settings in `~/.ssh/config`.
+`hosts` contains SSH aliases or `user@host` entries. Keep ports, keys, proxies, IPv6, and other connection settings in `~/.ssh/config`. Letee compares hosts as written, so `dev` and `julien@dev` are separate hosts, and listing the same login twice shows its sessions twice.
 
 For example:
 
@@ -206,13 +206,11 @@ persistent_ssh = false
 
 SSH configuration still applies, so this opt-out does not disable multiplexing configured there. It also skips letee's startup master reset.
 
-Host names must match:
+Hosts take an optional `user@` prefix. The user and the host must each match the pattern below and must not start with `-`. The whole entry is at most 64 characters.
 
 ```text
-[A-Za-z0-9_.-]{1,64}
+[A-Za-z0-9_.-]+
 ```
-
-SSH hosts must not start with `-`.
 
 ## Tmux configuration overlay
 

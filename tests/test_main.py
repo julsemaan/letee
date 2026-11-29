@@ -565,6 +565,17 @@ class MainTest(unittest.TestCase):
                         main(["create", "ssh", "--", host, "work"])
                     create.assert_not_called()
 
+    def test_create_ssh_accepts_user_at_host(self):
+        with (
+            patch("letee.operations.sessions.create", side_effect=SystemExit("stop")) as create,
+            patch("letee.cockpit.right_pane", return_value="pane"),
+            patch("letee.__main__.cockpit.switch"),
+        ):
+            with self.assertRaisesRegex(SystemExit, "stop"):
+                main(["create", "ssh", "julien@example.com", "work"])
+
+        create.assert_called_once_with(Target("ssh", "work", "julien@example.com"))
+
     def test_create_local_keeps_option_like_session_support(self):
         target = Target("local", "-V")
         with (

@@ -42,7 +42,7 @@ _ORDER_WORDS = {"priority": "Priority", "session": "Session"}
 _ORDER_GAP = "  "
 _COLLAPSE = {False: "«", True: "<<"}  # keyed by ASCII mode
 NAME_RULE = "Letters, numbers, _ -"  # names.SESSION_NAME_RE
-HOST_RULE = "SSH host or alias: letters, numbers, _ . -"  # names.NAME_RE
+HOST_RULE = "SSH alias or user@host: letters, numbers, _ . - @"  # names.validate_host
 # Add views that read typed text and show the cursor.
 _TEXT_VIEWS = ("search", "name", "host")
 _MORE = {"up": {False: "↑ more", True: "^ more"}, "down": {False: "↓ more", True: "v more"}}  # keyed by ASCII mode
@@ -2795,7 +2795,7 @@ def _draw_name(stdscr: curses.window, state: SidebarState, dimmed: bool = False)
     attr = _color("title") or (curses.A_BOLD | curses.A_REVERSE)
     ascii_mode = _ascii()
     if state.add_view == "host":
-        title, label, placeholder, rule, action = " letee / Add host", "Host", "ssh-alias", HOST_RULE, "add"
+        title, label, placeholder, rule, action = " letee / Add host", "Host", "user@host or alias", HOST_RULE, "add"
     else:
         # Same layout as add-search: the host lives in the title and the field sits on row 1.
         host = "localhost" if state.creation_host == "" else (state.creation_host or "")

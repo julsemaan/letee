@@ -372,6 +372,15 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config.load_prefix(), "C-a")
         self.assertEqual(config.load_timing().retry_max_delay, 7)
 
+    def test_add_and_remove_user_at_host(self):
+        self.write_config('hosts = ["dev"]\n')
+
+        config.add_host("julien@example.com")
+        self.assertEqual(config.load_hosts(), ["dev", "julien@example.com"])
+
+        config.remove_host("julien@example.com")
+        self.assertEqual(config.load_hosts(), ["dev"])
+
     def test_host_edits_reject_duplicates_unknown_and_invalid_hosts(self):
         self.write_config('hosts = ["dev"]\n')
         cases = (

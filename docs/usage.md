@@ -188,7 +188,7 @@ Remove a session from tracking to stop automatic recreation. Killing through let
 The Add screen searches discovered sessions and creates new ones:
 
 - `C-s +` opens a location picker, then the search for the chosen location.
-- `add host` in the picker prompts for an SSH alias and adds it to `hosts` in `config.toml`. The host shows as `connecting…` until discovery reaches it.
+- `add host` in the picker prompts for an SSH alias or `user@host` and adds it to `hosts` in `config.toml`. The host shows as `connecting…` until discovery reaches it.
 - `r` on a remote host row removes it from `hosts` after a `y/N` prompt. Selecting an unavailable host shows why it failed. Localhost can't be removed.
 - Typing searches every discovered session on the chosen host's `letee.inner` server, including tracked sessions. A `＋` row appears when the typed name is free and valid.
 - `Enter` on a tracked session switches to it without changing tracked-session state.
