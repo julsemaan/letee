@@ -348,6 +348,66 @@ class ConfigTest(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, rf"Invalid config .*Invalid host: {host!r}"):
                     config.load_hosts()
 
+    def test_add_and_remove_host_keep_comments_and_other_keys(self):
+        text = '# letee\nhosts = ["dev"]  # remotes\nprefix = "C-a"\n\n[timing]\n# tuned\nretry_max_delay = 7\n'
+        self.write_config(text)
+
+        config.add_host("prod")
+
+        written = (Path(self.tempdir.name) / "config.toml").read_text()
+        self.assertEqual(written, text.replace('["dev"]', '["dev", "prod"]'))
+        self.assertEqual(config.load_hosts(), ["dev", "prod"])
+
+        config.remove_host("dev")
+
+        self.assertEqual((Path(self.tempdir.name) / "config.toml").read_text(), text.replace('["dev"]', '["prod"]'))
+        self.assertFalse((Path(self.tempdir.name) / "config.toml.tmp").exists())
+
+    def test_add_host_creates_missing_hosts_key(self):
+        self.write_config('prefix = "C-a"\n\n[timing]\nretry_max_delay = 7\n')
+
+        config.add_host("dev")
+
+        self.assertEqual(config.load_hosts(), ["dev"])
+        self.assertEqual(config.load_prefix(), "C-a")
+        self.assertEqual(config.load_timing().retry_max_delay, 7)
+
+    def test_host_edits_reject_duplicates_unknown_and_invalid_hosts(self):
+        self.write_config('hosts = ["dev"]\n')
+        cases = (
+            (config.add_host, "dev", "already configured"),
+            (config.remove_host, "prod", "not configured"),
+            (config.add_host, "bad host", "Invalid host"),
+            (config.add_host, "-oProxy", "Invalid host"),
+        )
+        for edit, host, message in cases:
+            with self.subTest(edit=edit.__name__, host=host):
+                with self.assertRaisesRegex(SystemExit, message):
+                    edit(host)
+                self.assertEqual(config.load_hosts(), ["dev"])
+
+    def test_host_edits_reject_invalid_toml_without_writing(self):
+        self.write_config("hosts = [\n")
+
+        with self.assertRaisesRegex(SystemExit, "Invalid config TOML"):
+            config.add_host("dev")
+
+        self.assertEqual((Path(self.tempdir.name) / "config.toml").read_text(), "hosts = [\n")
+
+    def test_config_revision_changes_after_host_write(self):
+        self.write_config("hosts = []\n")
+        before = config.config_revision()
+
+        with patch("letee.config.os.replace", wraps=config.os.replace) as replace:
+            config.add_host("dev")
+
+        replace.assert_called_once()
+        self.assertIsNotNone(before)
+        self.assertNotEqual(config.config_revision(), before)
+
+    def test_config_revision_is_none_without_config(self):
+        self.assertIsNone(config.config_revision())
+
     def test_missing_sessions_file_loads_empty(self):
         self.assertEqual(config.load_sessions(), [])
 

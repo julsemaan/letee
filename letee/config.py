@@ -11,6 +11,9 @@ import re
 from pathlib import Path
 import tomllib
 
+import tomlkit
+from tomlkit.exceptions import ParseError
+
 from . import diagnostics
 from .names import DEFAULT_SERVER, Target, normalize_server, parse_target, validate_host
 
@@ -440,6 +443,54 @@ def load_hosts() -> list[str]:
     except SystemExit as error:
         diagnostics.error(error, handling="exit", reason="invalid_config_host")
         raise SystemExit(f"Invalid config {cfg}: {error}") from error
+
+
+def config_revision() -> tuple[int, ...] | None:
+    # The inode catches atomic replaces that land within one coarse timestamp tick.
+    try:
+        stat = paths()[0].stat()
+        return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino, stat.st_size
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def _edit_hosts():
+    """Yield the `hosts` array and write config.toml back atomically, keeping comments and layout."""
+    cfg, _ = ensure_config()
+    with file_lock(cfg.with_suffix(".lock")):
+        try:
+            document = tomlkit.parse(cfg.read_text())
+        except ParseError as error:
+            diagnostics.error(error, handling="exit", reason="invalid_config_toml")
+            raise SystemExit(f"Invalid config TOML {cfg}: {error}") from error
+        if "hosts" not in document:
+            document["hosts"] = tomlkit.array()
+        hosts = document["hosts"]
+        if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
+            diagnostics.error(handling="exit", reason="invalid_hosts_list")
+            raise SystemExit(f"Invalid config {cfg}: hosts must be a list of strings")
+        yield hosts
+        temporary = cfg.with_suffix(".toml.tmp")
+        temporary.write_text(tomlkit.dumps(document))
+        os.replace(temporary, cfg)
+    diagnostics.log("config.hosts_written", host_count=len(hosts))
+
+
+def add_host(host: str) -> None:
+    host = validate_host(host)
+    with _edit_hosts() as hosts:
+        if host in hosts:
+            raise SystemExit(f"Host already configured: {host}")
+        hosts.append(host)
+
+
+def remove_host(host: str) -> None:
+    host = validate_host(host)
+    with _edit_hosts() as hosts:
+        if host not in hosts:
+            raise SystemExit(f"Host not configured: {host}")
+        hosts.remove(host)
 
 
 def load_sessions(server: str | None = None) -> list[Target]:

@@ -57,7 +57,7 @@ The `LETEE_CONFIG_DIR` environment variable can override `~/.config/letee` when 
 | `tmux_config_overlay` | `true` | Sources letee's tmux settings on managed local and remote tmux servers. |
 | `session_restore` | `true` | Saves `letee.inner` sessions and restores them after a restart. See [restore after a restart](https://github.com/julsemaan/letee/blob/main/docs/usage.md#restore-after-a-restart). The local cockpit's setting applies to remote hosts too. |
 
-`agent_panel_resize_step` affects the current sidebar process only. With the default, `[` and `]` change the Agents share from `40%` to `45%` to `50%`. Rerun `letee` after changing configuration.
+`agent_panel_resize_step` affects the current sidebar process only. With the default, `[` and `]` change the Agents share from `40%` to `45%` to `50%`. Rerun `letee` after changing configuration other than `hosts`.
 
 Configuration, hosts, prefix, dimensions, timeout, and SSH settings are shared by named cockpits. Tracked sessions, their order, active target, alerts, and cockpit panes are isolated per outer server. See the [usage reference](https://github.com/julsemaan/letee/blob/main/docs/usage.md) for the server and persistence model.
 
@@ -183,6 +183,8 @@ For example:
 ```toml
 hosts = ["my-remote-machine"]
 ```
+
+Changes to `hosts` apply while letee runs, whether you edit the file or use `add host` and `r` in the Add session picker. In-app edits keep the file's comments and layout. Hosts added at runtime skip the interactive SSH check that runs at startup, so their key must already be in the SSH agent or work without a passphrase. Otherwise the host shows `auth failed`; load the key with `ssh-add` or restart letee. Tracked sessions on a removed host stay tracked and show as unavailable until you add the host back.
 
 By default, letee makes OpenSSH reuse one authenticated transport per host with `ControlMaster=auto`, `ControlPersist=10m`, and `ControlPath=~/.ssh/letee-%C`. Later discovery polls, switches, creates, and kills avoid repeating TCP setup, key exchange, and authentication. Control sockets remain for 10 minutes after the last use. Before SSH preparation or discovery on a fresh cockpit startup, letee closes its managed masters for configured hosts. This also happens on non-TTY starts. Missing masters are normal; other reset failures produce a warning and startup continues.
 
