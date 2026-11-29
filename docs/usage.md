@@ -4,7 +4,7 @@
 
 `letee` creates or attaches to a dedicated outer tmux server. The outer server uses the `letee@v1` socket and `letee` session by default. A named cockpit uses the `letee@v1-<name>` socket. Reopening the same name runs `attach -d`, moving that cockpit to the newest terminal.
 
-The cockpit uses letee's bundled tmux when available. Inner local and remote sessions use the tmux installed on their host.
+The cockpit and the inner sessions use letee's bundled tmux, so remote hosts need letee installed. If a host lacks it, its sessions show `letee missing` with the install command, and they connect once letee is installed. Inside letee sessions, `tmux` resolves to the bundled binary. Platforms without a bundle use tmux from PATH.
 
 The outer server owns the layout only:
 
@@ -25,6 +25,22 @@ The compact strip shows session numbers, including numbers beyond 9, and agents 
 ## Inner tmux servers
 
 Managed local and remote sessions run on a dedicated tmux server named `letee.inner` on each host. Named outer cockpits on the same host share those inner sessions. The ordinary tmux default server is outside letee's scope. Sessions there keep running but are not discovered or changed.
+
+## Restore after a restart
+
+Letee saves every session on `letee.inner` with a bundled copy of [tmux-resurrect](https://github.com/tmux-plugins/tmux-resurrect). A running sidebar saves a host when its windows or panes change, and at least once a minute otherwise. When that host's `letee.inner` starts again after a reboot or crash, the next session letee opens or creates there brings back every saved session: windows, pane layout, working directories, and the programs resurrect restarts by default (`vim`, `less`, `htop` and a few others). This works for local and SSH hosts. A remote host needs letee installed, just like for attaching.
+
+Remote recovery runs in the background. The selected pane shows elapsed time and affected sidebar sessions show `restoring…`. You can switch sessions or hosts while it finishes. Recovery only attaches automatically if you are still waiting there; it never switches you back. If recovery fails, letee reports the failure and tries opening the selected session without restoring. Select it again to retry.
+
+To restart more programs, set `@resurrect-processes` in your `~/.tmux.conf`, which `letee.inner` loads. For example, to resume Claude Code sessions:
+
+```tmux
+set -g @resurrect-processes '"~claude->claude --continue"'
+```
+
+To bring back pane contents too, add `set -g @resurrect-capture-pane-contents on`.
+
+Saves live in `${XDG_STATE_HOME:-~/.local/state}/letee/resurrect` on each host. Changes made while no sidebar runs for a host are not saved. Don't enable `@continuum-restore` on `letee.inner`; letee already decides when to restore. Turn the feature off with `session_restore = false` in the [configuration](https://github.com/julsemaan/letee/blob/main/docs/configuration.md).
 
 ## Named cockpits
 
@@ -59,6 +75,7 @@ The default prefix for these examples is `C-s`. `-L <name>` selects a named oute
 | `letee kill <target>` | Kill a target tmux session and remove it from the selected server's tracked list. |
 | `letee rename <target> <new-session>` | Rename a tracked target and update that target in the selected server. |
 | `letee kill-server` | Kill the selected outer letee server. |
+| `letee tmux [args...]` | Run letee's tmux with the arguments unchanged, for example `letee tmux -L letee.inner ls`. `-L` after `tmux` goes to tmux. |
 
 The optional `region` for `focus-sidebar` is `sessions`, `agents`, `add`, `remove`, `kill`, `alert`, `previous_agent`, `next_agent`, `previous_session`, or `next_session`.
 

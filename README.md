@@ -19,7 +19,7 @@ It adds a persistent sidebar to an existing terminal. Your sessions remain ordin
 
 ## Requirements
 
-You need tmux on every machine where letee runs sessions, local or remote. Letee's bundled tmux only runs the cockpit.
+Install letee on every machine where letee runs sessions, local or remote. Letee runs those sessions on its bundled tmux. Platforms without a bundle need tmux on PATH.
 
 If you want to connect to machines remotely, you need OpenSSH (or SSH equivalent on your machine)
 
@@ -42,7 +42,7 @@ export PATH="$HOME/.local/bin:$PATH"
 letee
 ```
 
-To upgrade, run the same commands again.
+Run the same install command on each remote host you connect to. To upgrade, run the same commands again.
 
 To uninstall:
 
@@ -65,6 +65,8 @@ Letee opens an outer tmux cockpit with the sidebar on the left and the selected 
 Letee creates or attaches to a dedicated outer tmux server. Bare `letee` uses the `letee` outer socket; `-L NAME` uses `letee-NAME`. Reopening the same name uses `attach -d`, moving the cockpit to the newest terminal.
 
 Inner local and remote sessions use `letee.inner`, one shared server per host. Named outer cockpits on the same host share those inner sessions. The ordinary tmux default server is outside letee's scope. Sessions there stay running but are not discovered or changed.
+
+After a reboot or a crash of `letee.inner`, letee brings its sessions back with their windows, layout and working directories. See [restore after a restart](https://github.com/julsemaan/letee/blob/main/docs/usage.md#restore-after-a-restart).
 
 ## Open or add a local tmux session
 

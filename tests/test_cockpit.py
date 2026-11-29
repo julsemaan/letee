@@ -13,9 +13,10 @@ from letee.names import PaneTarget, Target
 
 
 def setUpModule():
-    reset = patch.object(cockpit.sessions, "reset_ssh_masters")
-    reset.start()
-    unittest.addModuleCleanup(reset.stop)
+    for name, value in (("reset_ssh_masters", None), ("missing_letee", [])):
+        patcher = patch.object(cockpit.sessions, name, return_value=value)
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
 
 
 class SidebarCollapseTest(unittest.TestCase):
@@ -355,6 +356,24 @@ class CockpitStartupTest(unittest.TestCase):
         self.assertIn("SSH check complete: 1 ready, 1 failed.", text)
         self.assertIn("ssh prod", text)
         self.assertIn("Starting letee...", text)
+
+    def test_hosts_without_letee_are_reported_with_install_command(self):
+        output = []
+        with (
+            patch.object(cockpit.sessions, "ensure_ssh_agent", return_value=None),
+            patch.object(cockpit.sessions, "group_hosts", return_value=[["dev"], ["prod"]]),
+            patch.object(cockpit.sessions, "prepare_host", return_value=True),
+            patch.object(cockpit.sessions, "missing_letee", return_value=["prod"]) as missing_letee,
+            patch("builtins.print", side_effect=lambda *args, **kwargs: output.append(str(args[0]))),
+            patch.object(cockpit.sys.stdin, "isatty", return_value=True),
+        ):
+            cockpit._prepare_remote_hosts(["dev", "prod"])
+
+        missing_letee.assert_called_once_with(["dev", "prod"])
+        self.assertIn("[1/2] dev — ready", output)
+        self.assertIn("[2/2] prod — letee missing", output)
+        self.assertIn("SSH check complete: 1 ready, 0 failed, 1 letee missing.", output)
+        self.assertIn(f"Install letee on prod: {cockpit.sessions.INSTALL_COMMAND}", output)
 
     def test_only_failed_probes_retry_sequentially_after_agent_setup(self):
         order = []
@@ -1532,6 +1551,15 @@ class CockpitLayoutTest(unittest.TestCase):
             cockpit.switch_reconnecting(target)
         respawn = next(item.args[4] for item in command.call_args_list if item.args[0] == "respawn-pane")
         self.assertEqual(respawn, cockpit._reconnecting_command(target))
+        with (
+            patch.object(cockpit, "right_pane", return_value="%2"),
+            patch.object(cockpit.tmux, "tmux") as command,
+            patch.object(cockpit, "_respawn_attachment") as attach,
+        ):
+            cockpit.switch_reconnecting(target, cockpit.sessions.LETEE_MISSING)
+        respawn = next(item.args[4] for item in command.call_args_list if item.args[0] == "respawn-pane")
+        self.assertEqual(respawn, cockpit._reconnecting_command(target, cockpit.sessions.LETEE_MISSING))
+        attach.assert_not_called()
 
     def test_deferred_switch_shows_spinner_before_preparing_and_attaches(self):
         target = Target("ssh", "work", "dev")
@@ -1757,6 +1785,15 @@ class CockpitLayoutTest(unittest.TestCase):
         self.assertNotIn("ssh:dev:work", command[4])
         self.assertNotIn("tail -f", command[4])
 
+    def test_letee_missing_screen_shows_host_and_install_command(self):
+        command = cockpit._reconnecting_command(cockpit.Target("ssh", "work", "dev"), cockpit.sessions.LETEE_MISSING)
+        text = shlex.split(command)[2]
+        self.assertIn("letee not installed", text)
+        self.assertIn("Install letee on dev", text)
+        self.assertIn(cockpit.sessions.INSTALL_COMMAND, text)
+        self.assertIn("Waiting for letee", command)
+        self.assertNotIn("Connection interrupted", command)
+
     def test_reconnecting_uses_ascii_spinner_when_requested(self):
         with patch.dict(cockpit.os.environ, {"LETEE_ASCII": "1"}):
             command = cockpit._reconnecting_command(cockpit.Target("ssh", "work", "dev"))
@@ -1831,6 +1868,32 @@ class CockpitLayoutTest(unittest.TestCase):
             patch.object(cockpit.tmux, "out", return_value=command),
         ):
             self.assertEqual(cockpit.current_target(), cockpit.Target("local", "work"))
+
+    def test_current_target_recovers_from_quoted_bundled_tmux_path(self):
+        payload = "PATH='/opt/letee bundle:'\"$PATH\" '/opt/letee bundle/tmux' -L letee.inner -T clipboard new-session -A -s work"
+        cases = (
+            (f"env -u TMUX {payload}", cockpit.Target("local", "work")),
+            (shlex.join(["ssh", "-t", "dev", payload]), cockpit.Target("ssh", "work", "dev")),
+        )
+        for command, expected in cases:
+            with (
+                self.subTest(command=command),
+                patch.object(cockpit, "_option", return_value=""),
+                patch.object(cockpit, "right_pane", return_value="%2"),
+                patch.object(cockpit.tmux, "out", return_value=command),
+            ):
+                self.assertEqual(cockpit.current_target(), expected)
+
+    def test_current_target_clears_stale_marker_for_quoted_bundled_legacy_attach(self):
+        command = "env -u TMUX '/opt/letee bundle/tmux' -L letee -T clipboard new-session -A -s other"
+        with (
+            patch.object(cockpit, "_option", return_value="local:work"),
+            patch.object(cockpit, "right_pane", return_value="%2"),
+            patch.object(cockpit.tmux, "out", return_value=command),
+            patch.object(cockpit.tmux, "tmux") as tmux_call,
+        ):
+            self.assertIsNone(cockpit.current_target(repair=True))
+            tmux_call.assert_called_once()
 
     def test_current_target_recovers_from_remote_inner_attach_command(self):
         command = "ssh -t dev 'tmux -L letee.inner -T clipboard new-session -A -s work'"

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Literal
 
-from . import __version__, cockpit, config, diagnostics, operations, runtime, tui, workspace
+from . import __version__, cockpit, config, diagnostics, operations, resurrect, runtime, tui, workspace
 from . import sessions as sessions
 from .operations import (
     Effect, EffectResult, perform as _perform_effect,
@@ -31,7 +31,7 @@ from .config import (
     load_timing,
 )
 from .names import PaneTarget, Target, validate_session_name
-from .workspace import AgentActivity, visible_agents
+from .workspace import RETRYING_STATUSES, AgentActivity, visible_agents
 from .runtime import _focused_agent_id as _focused_agent_id
 
 
@@ -385,7 +385,6 @@ class RestorationRetry:
         self.target = None
         self.delay = 0
         self.deadline = 0
-        self.overlay = None
         # Navigation resets backoff, not consumption of an already sampled exit.
         self._diagnostic_deferral = None
         self._diagnostic_deferred_at = 0
@@ -464,6 +463,9 @@ class SessionReconciler:
             self._failed_launch = shared_launch_id
             self._awaiting_discovery.pop(active, None)
             self._retries.setdefault(active, RestorationRetry()).failed(active, now)
+            if restoration_retry is not None:
+                # A failed launch replaces the screen even without a pane-exit tuple.
+                restoration_retry.overlay = None
         # Retain successful clears while their marker is cached, and all pending clears.
         for key, (worker, succeeded) in list(self._startup_clears.items()):
             if not worker.is_alive() and (
@@ -572,6 +574,8 @@ def _reconcile_attachment_failure(
         return interrupted
     retry.failed(failure[0], now)
     retry.last_failure = failure
+    # Every failure path replaces the pane with the unavailable view, never the install hint.
+    retry.overlay = None
     return target
 
 
@@ -593,6 +597,8 @@ def _sync_active_session(
             return interrupted if interrupted == target else None
     if target is None:
         return None
+    if sessions.remote_restoring(target):
+        return interrupted
 
     def run(effect: Effect) -> bool:
         diagnostics.log("restoration_requested", **_trace_effect(effect), status=_target_status(target, snapshot))
@@ -615,13 +621,15 @@ def _sync_active_session(
 
     status = _target_status(target, snapshot)
     if (
-        status in ("connecting…", "reconnecting…", "unavailable")
+        status in (*RETRYING_STATUSES, "unavailable")
         and shared_deadline is not None
         and (time.monotonic() if now is None else now) < shared_deadline
     ):
         return interrupted
-    if status in ("connecting…", "reconnecting…"):
-        if interrupted != target and not run(Effect("show_reconnecting", target, automatic=True)):
+    if status in RETRYING_STATUSES:
+        # Startup moves a host from "connecting…" to "letee missing" under an overlay already on screen.
+        stale = retry is not None and (status == sessions.LETEE_MISSING) != (retry.overlay == sessions.LETEE_MISSING)
+        if (interrupted != target or stale) and not run(Effect("show_reconnecting", target, automatic=True, message=status)):
             return interrupted
         return marker_after_submit(target)
     if status is None and (interrupted == target or target not in snapshot.sessions):
@@ -673,6 +681,12 @@ def _reconcile_active_session_effect(
                 retry.failed(target, time.monotonic() if completed is None else completed)
         elif not result.effect.automatic and (navigation or result.effect.kind == "show_reconnecting"):
             retry.reset()
+        if not result.error and (navigation or result.effect.kind in ("show_reconnecting", "show_unavailable")):
+            # Record which status the screen shows so _sync_active_session can refresh it.
+            retry.overlay = result.effect.message if result.effect.kind == "show_reconnecting" else None
+        elif result.error and navigation and not result.effect.automatic:
+            # A failed manual switch replaces the screen with the unavailable view.
+            retry.overlay = None
     if not result.error and navigation:
         return None
     if (
@@ -705,7 +719,7 @@ def _entries(snapshot: SessionSnapshot, favorites: list[Target] | None = None) -
     slots = {target: slot for slot, target in enumerate(favorites[:9], 1)}
     out: list[Entry] = []
     for target in favorites:
-        status = _target_status(target, snapshot)
+        status = "restoring…" if sessions.remote_restoring(target) else _target_status(target, snapshot)
         out.append(Entry(
             target.session,
             "session",
@@ -766,7 +780,7 @@ def _search_entries(
     if source is None:
         return [Entry("connecting…", "unavailable", host=host)]
     if not source.available:
-        label = f"reconnecting…: {_unavailable_reason(source)}" if source.error else "reconnecting…"
+        label = source.status or (f"reconnecting…: {_unavailable_reason(source)}" if source.error else "reconnecting…")
         return [Entry(label, "unavailable", host=host)]
     needle = filter_text.lower()
     matches = [
@@ -809,6 +823,8 @@ def _unavailable_reason(source: SourceSnapshot | None) -> str:
     """A few words on why a host is unavailable; discovery errors are raw ssh/tmux stderr."""
     if source is None:
         return "connecting…"
+    if source.status:
+        return source.status
     error = (source.error or "").strip()
     lowered = error.lower()
     reason = next((short for needle, short in _ERROR_REASONS if needle in lowered), None)
@@ -1231,6 +1247,11 @@ def _apply_effect(
     if effect.automatic and result.stale_navigation:
         _log_effect_applied(result, state)
         return False
+    if result.stale_navigation and effect.kind in ("add_switch", "create"):
+        # Manual additions only go stale when canceled before anything is saved.
+        state.favorites[:] = result.favorites
+        _log_effect_applied(result, state)
+        return False
     if result.error and not result.partial_success:
         if effect.kind == "save_favorites":
             state.favorites[:] = result.favorites
@@ -1364,6 +1385,16 @@ def _execute(
 class EffectRunner:
     def __init__(self) -> None:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="letee-action")
+        self._recovery_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="letee-recovery")
+        # Explicit navigation must not queue behind background restores waiting on one host.
+        self._navigation_recovery_executor = ThreadPoolExecutor(thread_name_prefix="letee-navigation-recovery")
+        self._recoveries: dict[Target, Future[EffectResult]] = {}
+        # Replaced recoveries still report back so the reconciler can clear their pending request.
+        self._superseded_recoveries: list[Future[EffectResult]] = []
+        self._recovery_revisions: dict[Target | PaneTarget, int] = {}
+        self._recovery_effects: dict[Target, Effect] = {}
+        self._recovery_followups: dict[Target, tuple[Effect, tuple[Target, ...], str | None, int]] = {}
+        self._navigation_revision = 0
         self._future: Future[EffectResult] | None = None
         self._effect: Effect | None = None
         self._action_id: str | None = None
@@ -1464,6 +1495,52 @@ class EffectRunner:
         input_id: str | None = None,
     ) -> bool:
         effect = operations.capture(effect)
+        remote_recovery = operations.needs_remote_recovery(effect)
+        running = self._recovery_effects.get(effect.target) if remote_recovery else None
+        # An explicit request that overlaps background preparation waits for it instead of being dropped.
+        follow_up = (
+            running is not None and not effect.automatic
+            and running.automatic and running.kind == "ensure_created"
+        )
+        if running is not None and (effect.automatic or (
+            self._recovery_revisions[effect.target] == self._navigation_revision
+            and (not follow_up or effect.target in self._recovery_followups)
+        )):
+            return False
+        # A request the busy runner rejects must not invalidate the work it already accepted.
+        rejected = not remote_recovery and self._future is not None and not (
+            self._effect is not None
+            and self._effect.kind in ("switch", "switch_pane", "show_reconnecting", "ensure_created")
+            and effect.kind in ("switch", "switch_pane", "show_reconnecting")
+        )
+        if not rejected and not effect.automatic and effect.kind in (
+            "switch", "switch_pane", "add_switch", "create", "show_reconnecting"
+        ):
+            self._navigation_revision += 1
+        if remote_recovery or (not effect.automatic and effect.kind in (
+            "switch", "switch_pane", "add_switch", "create", "show_reconnecting"
+        )):
+            revision = self._navigation_revision
+            effect = replace(effect, navigation_current=lambda: self._navigation_revision == revision)
+        if remote_recovery:
+            if not effect.automatic and self._pending_navigation is not None:
+                old_effect, _, old_action_id, old_input_id = self._pending_navigation
+                self._pending_navigation = None
+                diagnostics.get_diagnostics(server=cockpit.tmux.SERVER).emit(
+                    "effect_result",
+                    **_trace_effect(old_effect),
+                    action_id=old_action_id,
+                    input_id=old_input_id,
+                    status="superseded",
+                    stale_navigation=True,
+                    **self._state_trace(),
+                )
+            if follow_up:
+                self._recovery_revisions[effect.target] = revision
+                self._recovery_followups[effect.target] = (effect, favorites, input_id, revision)
+            else:
+                self._start_recovery(effect, favorites, input_id, revision)
+            return True
         debug = diagnostics.get_diagnostics(server=cockpit.tmux.SERVER)
         action_id = debug.new_action_id()
         debug.emit(
@@ -1474,11 +1551,7 @@ class EffectRunner:
             **self._state_trace(),
         )
         if self._future is not None:
-            if (
-                self._effect is not None
-                and self._effect.kind in ("switch", "switch_pane", "show_reconnecting", "ensure_created")
-                and effect.kind in ("switch", "switch_pane", "show_reconnecting")
-            ):
+            if not rejected:
                 if self._pending_navigation is not None:
                     old_effect, _, old_action_id, old_input_id = self._pending_navigation
                     debug.emit(
@@ -1528,7 +1601,35 @@ class EffectRunner:
         self._start(effect, favorites, action_id, input_id)
         return True
 
+    def _start_recovery(
+        self,
+        effect: Effect,
+        favorites: tuple[Target, ...],
+        input_id: str | None,
+        revision: int,
+    ) -> None:
+        self._recovery_revisions[effect.target] = revision
+        self._recovery_effects[effect.target] = effect
+        if effect.target in self._recoveries:
+            self._superseded_recoveries.append(self._recoveries[effect.target])
+        executor = self._recovery_executor if effect.automatic else self._navigation_recovery_executor
+        self._recoveries[effect.target] = executor.submit(
+            copy_context().run, self._run_effect, effect, favorites, None, input_id)
+
     def poll(self) -> EffectResult | None:
+        for future in self._superseded_recoveries:
+            if future.done():
+                self._superseded_recoveries.remove(future)
+                return future.result()
+        for target, future in list(self._recoveries.items()):
+            if future.done():
+                del self._recoveries[target]
+                del self._recovery_revisions[target]
+                del self._recovery_effects[target]
+                follow_up = self._recovery_followups.pop(target, None)
+                if follow_up is not None and follow_up[0].navigation_current():
+                    self._start_recovery(*follow_up)
+                return future.result()
         if self._future is None or not self._future.done():
             return None
         debug = diagnostics.get_diagnostics(server=cockpit.tmux.SERVER)
@@ -1594,6 +1695,8 @@ class EffectRunner:
     def close(self) -> None:
         with diagnostics.operation("effect_shutdown"):
             self._executor.shutdown(wait=True, cancel_futures=True)
+            self._recovery_executor.shutdown(wait=True, cancel_futures=True)
+            self._navigation_recovery_executor.shutdown(wait=True, cancel_futures=True)
 
 
 def _current_target() -> Target | None:
@@ -2989,6 +3092,7 @@ def run(stdscr: curses.window) -> None:
     unavailable_target_shown: Target | None = None
     restoration_retry = RestorationRetry()
     reconciler = SessionReconciler()
+    saver = resurrect.SessionSaver() if config.load_session_restore() else None
     awaiting_navigation_sample = False
     pending_navigation: tuple[Target, str | None, PaneTarget | None] | None = None
     rendered: tuple[object, ...] | None = None
@@ -3482,8 +3586,8 @@ def run(stdscr: curses.window) -> None:
             mark_layout_dirty()
             if destination == target:
                 return None
-            if entries[index].status in ("connecting…", "reconnecting…"):
-                return Effect("show_reconnecting", destination)
+            if entries[index].status in RETRYING_STATUSES:
+                return Effect("show_reconnecting", destination, message=entries[index].status)
             return _transition(state, "switch", destination)
         if action in ("previous_agent", "next_agent"):
             candidates = [index for index, entry in enumerate(agent_entries) if entry.kind == "agent"]
@@ -3916,6 +4020,8 @@ def run(stdscr: curses.window) -> None:
                 )
             if not burst_count:
                 trace_transitions(poller.current_target)
+            if saver is not None:
+                saver.observe(poller.snapshot, now)
             if (
                 not burst_count
                 and not queued_input
@@ -4890,8 +4996,8 @@ def run(stdscr: curses.window) -> None:
                     mark_input(True, "open_session_search")
                     continue
                 elif entry.target:
-                    if entry.status in ("connecting…", "reconnecting…"):
-                        effect = Effect("show_reconnecting", target=entry.target)
+                    if entry.status in RETRYING_STATUSES:
+                        effect = Effect("show_reconnecting", target=entry.target, message=entry.status)
                     else:
                         effect = _transition(state, "add_switch" if state.add_view == "search" else "switch", entry.target)
             elif key == ord(sidebar_keys["kill"]):
