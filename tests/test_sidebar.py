@@ -4104,10 +4104,12 @@ class AddFlowTest(OperationTestCase):
 
         sidebar._start_add_host(state)
         state.creation_text = "dev"
+        state.focused_region = "agents"
         self.assertEqual(state.add_view, "host")
         sidebar._add_back(state)
 
         self.assertEqual((state.add_view, state.creation_text), ("location", ""))
+        self.assertEqual(state.focused_region, "sessions")
 
     def test_rename_back_still_closes_the_add_flow(self):
         state = SidebarState()

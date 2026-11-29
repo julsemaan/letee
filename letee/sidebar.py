@@ -899,6 +899,7 @@ def _add_back(state: SidebarState) -> None:
         state.filter_text = ""
         state.creation_host = None
         state.creation_text = ""
+        state.focused_region = "sessions"
         return
     _reset_add(state)
 
