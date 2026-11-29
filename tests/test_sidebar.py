@@ -4446,13 +4446,20 @@ class AddRunLoopTest(OperationTestCase):
         self.poller.set_hosts.assert_called_once_with(("dev",))
 
     def test_invalid_config_shows_status_and_keeps_hosts(self):
-        watcher = unittest.mock.Mock(hosts=("dev",))
-        watcher.changed_hosts.side_effect = [SystemExit("Invalid config TOML x")] + [None] * 20
-        with patch("letee.sidebar._HostsWatcher", return_value=watcher):
-            screen = self._run_add_flow([-1, -1, STOP], snapshot())
+        cases = (
+            (SystemExit("Invalid config TOML x"), "Invalid config TOML x"),
+            (PermissionError(13, "Permission denied"), "Permission denied"),
+            (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), "can't decode byte 0xff"),
+        )
+        for error, message in cases:
+            with self.subTest(error=type(error).__name__):
+                watcher = unittest.mock.Mock(hosts=("dev",))
+                watcher.changed_hosts.side_effect = [error] + [None] * 20
+                with patch("letee.sidebar._HostsWatcher", return_value=watcher):
+                    screen = self._run_add_flow([-1, -1, STOP], snapshot())
 
-        self.poller.set_hosts.assert_not_called()
-        self.assertIn("Invalid config TOML x", self._text(screen))
+                self.poller.set_hosts.assert_not_called()
+                self.assertIn(message, self._text(screen))
 
     def test_typed_name_then_enter_creates_and_tracks(self):
         with (

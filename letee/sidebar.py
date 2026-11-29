@@ -1719,7 +1719,7 @@ class _HostsWatcher:
         self.hosts = tuple(load_hosts())
 
     def changed_hosts(self) -> tuple[str, ...] | None:
-        """Return the new host list after an edit to it; raise SystemExit for invalid config."""
+        """Return the new host list after an edit to it; raise if config.toml is unreadable or invalid."""
         revision = config.config_revision()
         if revision == self._revision:
             return None
@@ -4052,7 +4052,7 @@ def run(stdscr: curses.window) -> None:
             if not burst_count:
                 try:
                     hosts = hosts_watcher.changed_hosts()
-                except SystemExit as error:
+                except (OSError, UnicodeError, SystemExit) as error:
                     # Keep polling the current hosts while the file is mid-edit or invalid.
                     diagnostics.error(error, handling="status", operation="reload_hosts")
                     show_status(str(error))
