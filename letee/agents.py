@@ -78,9 +78,10 @@ def _codex_listed(output: str) -> bool:
 
 
 def _pi_listed(output: str) -> bool:
+    user_section = output.split("Project packages:")[0]
     return any(
         line.strip() == PI_PACKAGE or line.strip().startswith(f"{PI_PACKAGE}@")
-        for line in output.splitlines()
+        for line in user_section.splitlines()
     )
 
 

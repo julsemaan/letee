@@ -99,6 +99,13 @@ class AgentsInstallTest(unittest.TestCase):
         self.assertEqual(lines[0], "claude: installed")
         self.assertEqual(self.calls, [CLAUDE_LIST, *CLAUDE_INSTALL])
 
+    def test_pi_project_package_still_installs_for_user(self):
+        self.on_path = {"pi"}
+        self.respond(PI_LIST, f"User packages:\n  npm:other\nProject packages:\n  {agents.PI_PACKAGE}@0.1.33\n    /path\n")
+        _, lines = self.install()
+        self.assertEqual(lines[2], "pi: installed")
+        self.assertEqual(self.calls, [PI_LIST, *PI_INSTALL])
+
     def test_failed_or_unparseable_listing_falls_back_to_install(self):
         self.on_path = {"claude", "codex"}
         self.respond(CLAUDE_LIST, "Usage: unknown option --json", returncode=1)
