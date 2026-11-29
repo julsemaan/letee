@@ -9,7 +9,7 @@ import stat
 import subprocess
 import sys
 
-from . import __version__, config, cockpit, diagnostics, operations, resurrect, sessions, tmux
+from . import __version__, agents, config, cockpit, diagnostics, operations, resurrect, sessions, tmux
 from .config import ensure_config
 from .discovery import discover
 from .names import (
@@ -76,6 +76,10 @@ def build_parser() -> argparse.ArgumentParser:
     ssh = create_sub.add_parser("ssh", help="create remote tmux session")
     ssh.add_argument("host")
     ssh.add_argument("session")
+
+    agents_parser = sub.add_parser("agents", help="manage coding agent integrations")
+    agents_sub = agents_parser.add_subparsers(dest="agents_action", required=True)
+    agents_sub.add_parser("install", help="install the agent-status plugin into coding agents on PATH")
     return parser
 
 
@@ -238,6 +242,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "forget":
             return 1 if resurrect.forget() == "failed" else 0
         return 0 if resurrect.save() == "saved" else 1
+    if args.command == "agents":
+        return agents.install()
     _configure_server(args.server)
     if args.command == "attachment-exited":
         diagnostics.log(

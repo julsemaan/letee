@@ -67,6 +67,7 @@ The default prefix for these examples is `C-s`. `-L <name>` selects a named oute
 | `letee list` | List discovered local and remote targets. |
 | `letee find-work` | Open Find in an existing cockpit. |
 | `letee list-servers` | List running verified letee outer servers. |
+| `letee agents install` | Install the agent-status plugin into supported coding agents on PATH. See [agent discovery](https://github.com/julsemaan/letee/blob/main/docs/agent-discovery.md). |
 | `letee focus-sidebar [region]` | Focus or reopen the sidebar and inject a sidebar action. With no region, focus Sessions. |
 | `letee switch <target>` | Switch the right pane to a target. |
 | `letee switch-session <1-9>` | Switch to a numbered tracked target. |
