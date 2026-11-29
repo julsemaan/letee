@@ -395,6 +395,15 @@ class ConfigTest(unittest.TestCase):
                     edit(host)
                 self.assertEqual(config.load_hosts(), ["dev"])
 
+    def test_host_edits_report_write_failures(self):
+        self.write_config('hosts = ["dev"]\n')
+
+        with patch("letee.config.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(SystemExit, "Could not update config .*disk full"):
+                config.add_host("prod")
+
+        self.assertEqual(config.load_hosts(), ["dev"])
+
     def test_host_edits_reject_invalid_toml_without_writing(self):
         self.write_config("hosts = [\n")
 

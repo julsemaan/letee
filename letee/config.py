@@ -457,23 +457,28 @@ def config_revision() -> tuple[int, ...] | None:
 @contextmanager
 def _edit_hosts():
     """Yield the `hosts` array and write config.toml back atomically, keeping comments and layout."""
-    cfg, _ = ensure_config()
-    with file_lock(cfg.with_suffix(".lock")):
-        try:
-            document = tomlkit.parse(cfg.read_text())
-        except ParseError as error:
-            diagnostics.error(error, handling="exit", reason="invalid_config_toml")
-            raise SystemExit(f"Invalid config TOML {cfg}: {error}") from error
-        if "hosts" not in document:
-            document["hosts"] = tomlkit.array()
-        hosts = document["hosts"]
-        if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
-            diagnostics.error(handling="exit", reason="invalid_hosts_list")
-            raise SystemExit(f"Invalid config {cfg}: hosts must be a list of strings")
-        yield hosts
-        temporary = cfg.with_suffix(".toml.tmp")
-        temporary.write_text(tomlkit.dumps(document))
-        os.replace(temporary, cfg)
+    cfg = paths()[0]
+    try:
+        ensure_config()
+        with file_lock(cfg.with_suffix(".lock")):
+            try:
+                document = tomlkit.parse(cfg.read_text())
+            except ParseError as error:
+                diagnostics.error(error, handling="exit", reason="invalid_config_toml")
+                raise SystemExit(f"Invalid config TOML {cfg}: {error}") from error
+            if "hosts" not in document:
+                document["hosts"] = tomlkit.array()
+            hosts = document["hosts"]
+            if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
+                diagnostics.error(handling="exit", reason="invalid_hosts_list")
+                raise SystemExit(f"Invalid config {cfg}: hosts must be a list of strings")
+            yield hosts
+            temporary = cfg.with_suffix(".toml.tmp")
+            temporary.write_text(tomlkit.dumps(document))
+            os.replace(temporary, cfg)
+    except OSError as error:
+        diagnostics.error(error, handling="exit", reason="config_write_failed")
+        raise SystemExit(f"Could not update config {cfg}: {error}") from error
     diagnostics.log("config.hosts_written", host_count=len(hosts))
 
 
