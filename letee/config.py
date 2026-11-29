@@ -495,7 +495,8 @@ def remove_host(host: str) -> None:
     with _edit_hosts() as hosts:
         if host not in hosts:
             raise SystemExit(f"Host not configured: {host}")
-        hosts.remove(host)
+        while host in hosts:
+            hosts.remove(host)
 
 
 def load_sessions(server: str | None = None) -> list[Target]:

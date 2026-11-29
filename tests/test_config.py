@@ -381,6 +381,13 @@ class ConfigTest(unittest.TestCase):
         config.remove_host("julien@example.com")
         self.assertEqual(config.load_hosts(), ["dev"])
 
+    def test_remove_host_removes_duplicate_entries(self):
+        self.write_config('hosts = ["dev", "dev", "prod"]\n')
+
+        config.remove_host("dev")
+
+        self.assertEqual(config.load_hosts(), ["prod"])
+
     def test_host_edits_reject_duplicates_unknown_and_invalid_hosts(self):
         self.write_config('hosts = ["dev"]\n')
         cases = (
