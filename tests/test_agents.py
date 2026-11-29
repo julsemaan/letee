@@ -99,6 +99,13 @@ class AgentsInstallTest(unittest.TestCase):
         self.assertEqual(lines[0], "claude: installed")
         self.assertEqual(self.calls, [CLAUDE_LIST, *CLAUDE_INSTALL])
 
+    def test_pi_filtered_package_is_not_reinstalled(self):
+        self.on_path = {"pi"}
+        self.respond(PI_LIST, f"User packages:\n  {agents.PI_PACKAGE} (filtered)\n")
+        _, lines = self.install()
+        self.assertEqual(lines[2], "pi: already installed")
+        self.assertEqual(self.calls, [PI_LIST])
+
     def test_pi_project_package_still_installs_for_user(self):
         self.on_path = {"pi"}
         self.respond(PI_LIST, f"User packages:\n  npm:other\nProject packages:\n  {agents.PI_PACKAGE}@0.1.33\n    /path\n")
