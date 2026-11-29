@@ -28,6 +28,148 @@ make check         # all quality gates
 
 Unit tests are safe to run next to a live letee: `tests/__init__.py` points `TMUX_TMPDIR`, the config dir and the agent-status dir at a throwaway directory. That only works when tests load as the `tests` package, so use `make test` or `python -m unittest` from the repo root, not `discover -s tests` without `-t .`.
 
+## OSC 7501 discovery investigation
+
+Historical gate: native Codex discovery was blocked on lifecycle validation.
+The investigation below is retained as evidence, not a claim of accurate discovery.
+
+The user subsequently explicitly approved an experimental opt-in implementation
+with stale status and real Codex validation outstanding, superseding the original
+lifecycle gate for this limited scope. `experimental_native_codex` defaults to
+false. Native reports override plugin Codex only on reporting panes; without a
+reliable empty-pane capability probe, clear restores plugin fallback. Reports
+can remain stale indefinitely, including across foreground replacement. There
+are no fabricated timestamps, ownership heuristics, new services or polling
+changes. Accurate lifecycle discovery still requires the validation below.
+
+Implementation checks: `make test` passed 1307 tests and `make lint` passed using
+`PATH=/tmp/letee-osc7501.W1NzHp/venv/bin:$PATH`. No host app, manual tmux run or
+E2E test was used for implementation validation.
+
+Tested tmux master revision `b2a01282069146476ceca974ff255437ff00865e`
+from https://github.com/tmux/tmux, built with `sh autogen.sh`,
+`./configure --prefix=<scratch>/install`, `make -j4`, and `make install`.
+System tmux was not replaced. Every tmux invocation used an absolute scratch
+socket with `-S`, scratch `TMUX_TMPDIR`, and no inherited `TMUX`.
+The server started with `-f /dev/null`; its panes ran
+`/bin/bash --noprofile --norc`, without OSC 133 integration.
+
+Results from synthetic TUI reports, repeated in a fresh disposable server:
+
+- `ESC ] 7501 ; app=codex:state=<state> ESC \\` exposes the name and state
+  through `pane_program_name` and `pane_program_state` independently per pane.
+- `working`, `blocked`, `idle`, `done`, and `error` round-trip correctly.
+  `state=clear` empties both fields.
+- A reporting command that exits without clearing leaves `codex|working`.
+  A long-running Python reporter also leaves `codex|working` after SIGSTOP
+  and SIGKILL, including after the shell regains the foreground.
+- Starting an unrelated `sleep` afterward still exposes `codex|working`.
+  Its foreground PGID differs from the shell PGID. The check used by
+  `sessions._foreground_pgid` therefore cannot establish report ownership.
+- `display-message -a` lists the populated state but omits it after clearing.
+  It is not a capability probe for an empty pane.
+
+To reproduce the stale-report case, run a foreground process in an isolated
+pane that writes `\x1b]7501;app=codex:state=working\x1b\\`, then sleeps.
+SIGKILL that process from outside the pane, query the two format fields,
+and start an unrelated foreground job. Both queries still return the old
+report. Always stop only the scratch server and verify the original host
+sockets afterward. The host sockets `letee.inner` and `letee@v1` were unchanged.
+
+A foreground-job existence check alone is insufficient. A future attempt
+needs verified ownership of the reporting foreground job, including across
+job replacement between polls, plus a capability check independent of field
+contents. Codex was not installed in the validation environment, so ordinary
+shared-daemon Codex and external-editor lifecycle behavior remain unverified.
+Do not describe this prototype as accurate discovery until these gates pass.
+
+Follow-up in the `osc7501-codex` worktree rebuilt the same pinned revision
+under `/tmp/letee-osc7501.W1NzHp` and reproduced these results. An additional
+check replaced the killed Python reporter with a nonreporting Python foreground
+job. Both `pane_current_command=python3` and `codex|working` remained visible.
+Checking the foreground command name therefore does not establish ownership
+either. Saving a PID after observing a report cannot fix the first-sample case:
+the report may already belong to a previous process. PID changes between later
+polls can reject some stale reports, but cannot associate the initial report
+with its writer. This does not rule out a future ownership mechanism.
+
+Source inspection of this revision confirms that `input_program_status` stores
+name, state and message on the pane, without a reporter PID or generation.
+`input_osc_7501` receives terminal bytes, not writer identity. The `?` response
+is a terminal-side capability handshake, not a discovery-side format probe.
+Neither field presence nor foreground process existence passes the gate.
+
+Decision: stop before native discovery implementation. No reliable ownership
+check was established, and Codex remains unavailable for shared-daemon,
+clean-exit and editor-handoff validation. Reopen after a mechanism can tie a
+report to its live foreground owner even on the first poll and after replacement
+between polls, then validate ordinary Codex. Do not replace that requirement
+with a command-name heuristic or assume clean-exit clearing covers SIGKILL.
+
+To reproduce same-command replacement, set `TMUX_BUILD` to the absolute scratch
+build directory containing `install/bin/tmux` at the pinned revision above, then
+run this self-contained check. It requires Python 3 and Bash, never launches
+letee, and removes only its own disposable server and files.
+
+```sh
+TMUX_BUILD=/absolute/scratch python3 - <<'PY'
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import time
+
+host = Path(f"/tmp/tmux-{os.getuid()}")
+def sockets():
+    return sorted(p.name for p in host.iterdir()) if host.exists() else []
+
+before = sockets()
+tmux = Path(os.environ["TMUX_BUILD"]) / "install/bin/tmux"
+assert tmux.is_absolute() and tmux.is_file(), tmux
+with tempfile.TemporaryDirectory(prefix="letee-osc7501-") as directory:
+    root = Path(directory)
+    env = dict(os.environ, TMUX_TMPDIR=directory)
+    env.pop("TMUX", None)
+    command = [str(tmux), "-S", str(root / "sock")]
+    def tm(*args):
+        return subprocess.check_output(command + list(args), env=env, text=True).strip()
+    def send(text):
+        tm("send-keys", "-t", "smoke:0.0", text, "Enter")
+        time.sleep(0.5)
+    def fields():
+        return tm("display-message", "-p", "-t", "smoke:0.0",
+                  "#{pane_current_command}|#{pane_program_name}|#{pane_program_state}")
+
+    reporter = root / "report.py"
+    reporter.write_text(
+        "import os, time\n"
+        "print('\\x1b]7501;app=codex:state=working\\x1b\\\\', end='', flush=True)\n"
+        f"open({str(root / 'pid')!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(300)\n"
+    )
+    try:
+        tm("-f", "/dev/null", "new-session", "-d", "-s", "smoke",
+           "/bin/bash --noprofile --norc")
+        send(f"python3 {reporter}")
+        original = fields()
+        assert original.endswith("|codex|working"), original
+        os.kill(int((root / "pid").read_text()), signal.SIGKILL)
+        time.sleep(0.5)
+        send("python3 -c 'import time; time.sleep(300)'")
+        replacement = fields()
+        assert replacement == original, (original, replacement)
+        print("Same-command replacement retains stale report:", replacement)
+    finally:
+        subprocess.run(command + ["kill-server"], env=env, check=False)
+        assert sockets() == before, "Host socket listing changed"
+        print("Host socket listing unchanged")
+PY
+```
+
+A scratch-installed uv allowed the earlier `make test` to pass all 1302 tests
+and `make lint` to pass. No E2E tests ran.
+
 ## Install script
 
 `install.sh` pins uv in `UV_VERSION`. To bump it, pick a release from [uv's releases](https://github.com/astral-sh/uv/releases) (0.8.5 or newer) and update the variable, plus the `setup-uv` `version` pins in `.github/workflows/`. CI's `installer` job runs shellcheck and an install, upgrade and uninstall on Linux and macOS.
