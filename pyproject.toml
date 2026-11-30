@@ -10,7 +10,7 @@ readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
 authors = [{ name = "Julien Semaan" }]
-dependencies = ["agent-status>=0.1.35"]
+dependencies = ["agent-status>=0.1.36", "tomlkit"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console :: Curses",

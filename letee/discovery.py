@@ -632,7 +632,13 @@ class DiscoveryPoller:
         self._local_snapshot = local or local_snapshot
         self._persistent_ssh = load_persistent_ssh() if persistent_ssh is None else persistent_ssh
         self.local = self._local_snapshot()
-        self.remotes: dict[str, SourceSnapshot | None] = dict.fromkeys(self.hosts)
+        self.remotes: dict[str, SourceSnapshot | None] = {}
+        self._next: dict[str, float] = {}
+        self._retry_delay: dict[str, float] = {}
+        # Scales discovery timeouts while a host keeps failing, so slow links get time to connect.
+        self._timeout_factor: dict[str, float] = {}
+        for host in self.hosts:
+            self._add_host(host)
         self._popen = popen
         self._clock = clock
         self._next_local_poll = self._clock() + LOCAL_POLL_INTERVAL
@@ -646,10 +652,6 @@ class DiscoveryPoller:
         self._resolver_lock = threading.Lock()
         self._closed = False
         self._active_remote_host: str | None = None
-        self._next = dict.fromkeys(self.hosts, 0.0)
-        self._retry_delay = dict.fromkeys(self.hosts, self._timing.retry_initial_delay)
-        # Scales discovery timeouts while a host keeps failing, so slow links get time to connect.
-        self._timeout_factor = dict.fromkeys(self.hosts, 1.0)
         self._max_timeout_factor = self._timing.remote_command_max_timeout / self._timing.remote_command_timeout
         self._poll_states: dict[str, tuple[str, float]] = {}
         diagnostics.log(
@@ -665,6 +667,47 @@ class DiscoveryPoller:
     @property
     def snapshot(self) -> SessionSnapshot:
         return SessionSnapshot(self.local, self.remotes.copy())
+
+    def _add_host(self, host: str) -> None:
+        """Start tracking host as connecting and due for discovery now."""
+        self.remotes[host] = None
+        self._next[host] = 0.0
+        self._retry_delay[host] = self._timing.retry_initial_delay
+        self._timeout_factor[host] = 1.0
+
+    def _stop_request(self, host: str, request: _Request, reason: str, outcome: str) -> None:
+        with _request_context(host, request.request_id, request.diagnostic_started, request.context, self.remotes[host]):
+            _stop_process(request.process, request_id=request.request_id, reason=reason)
+            request.output.close()
+            request.errors.close()
+            diagnostics.log("discovery.request_finished", host=host, request_id=request.request_id, outcome=outcome, elapsed_seconds=time.monotonic() - request.diagnostic_started, **_availability_fields(self.remotes[host], self.remotes[host]))
+
+    def set_hosts(self, hosts: Iterable[str]) -> None:
+        """Replace the polled hosts; removed hosts stop their discovery and leave the snapshot."""
+        hosts = tuple(validate_host(host) for host in hosts)
+        if hosts == self.hosts:
+            return
+        removed = [host for host in self.hosts if host not in hosts]
+        added = [host for host in hosts if host not in self.remotes]
+        with self._resolver_lock:
+            self.hosts = hosts
+            processes = [self._resolver_processes.pop(host) for host in removed if host in self._resolver_processes]
+        for process in processes:
+            _stop_process(process, reason="host_removed")
+        for host in removed:
+            if future := self._resolving.pop(host, None):
+                future.cancel()
+            if request := self._active.pop(host, None):
+                self._stop_request(host, request, "host_removed", "host_removed")
+            for state in (self._next, self._retry_delay, self._timeout_factor, self._poll_states):
+                state.pop(host, None)
+        if self._active_remote_host in removed:
+            self._active_remote_host = None
+        for host in added:
+            self._add_host(host)
+        # Rebuild in config order so the location picker follows it.
+        self.remotes = {host: self.remotes[host] for host in hosts}
+        diagnostics.log("discovery.hosts_changed", added_count=len(added), removed_count=len(removed), host_count=len(hosts))
 
     def _schedule(self, host: str, available: bool) -> None:
         if available:
@@ -733,9 +776,9 @@ class DiscoveryPoller:
         return changed
 
     def _register_resolver(self, host: str, process: object) -> None:
-        """Track a resolver's ssh process, or stop it if close() already ran."""
+        """Track a resolver's ssh process, or stop it if close() ran or its host was removed."""
         with self._resolver_lock:
-            if not self._closed:
+            if not self._closed and host in self.hosts:
                 self._resolver_processes[host] = process
                 return
         _stop_process(process, reason="close")
@@ -890,11 +933,7 @@ class DiscoveryPoller:
         if target.host not in self.remotes:
             return
         if request := self._active.pop(target.host, None):
-            with _request_context(target.host, request.request_id, request.diagnostic_started, request.context, self.remotes[target.host]):
-                _stop_process(request.process, request_id=request.request_id, reason="discard")
-                request.output.close()
-                request.errors.close()
-                diagnostics.log("discovery.request_finished", host=target.host, request_id=request.request_id, outcome="discarded", elapsed_seconds=time.monotonic() - request.diagnostic_started, **_availability_fields(self.remotes[target.host], self.remotes[target.host]))
+            self._stop_request(target.host, request, "discard", "discarded")
         source = self.remotes[target.host]
         if source:
             self.remotes[target.host] = SourceSnapshot(
@@ -920,9 +959,5 @@ class DiscoveryPoller:
         for process in processes:
             _stop_process(process, reason="close")
         for host, request in self._active.items():
-            with _request_context(host, request.request_id, request.diagnostic_started, request.context, self.remotes[host]):
-                _stop_process(request.process, request_id=request.request_id, reason="close")
-                request.output.close()
-                request.errors.close()
-                diagnostics.log("discovery.request_finished", host=host, request_id=request.request_id, outcome="closed", elapsed_seconds=time.monotonic() - request.diagnostic_started, **_availability_fields(self.remotes[host], self.remotes[host]))
+            self._stop_request(host, request, "close", "closed")
         self._active.clear()

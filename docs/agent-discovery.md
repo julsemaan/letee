@@ -27,6 +27,8 @@ claude plugin install agent-status@agent-status
 
 Restart Claude Code.
 
+Claude sessions embedded through the Agent SDK, such as pi's claude-bridge, don't show as separate agents, because the app embedding them already reports for that pane. If you installed the plugin before agent-status 0.1.36, update it with `claude plugin update agent-status@agent-status`.
+
 #### Codex
 
 ```sh

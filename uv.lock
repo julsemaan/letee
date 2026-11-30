@@ -4,14 +4,14 @@ requires-python = ">=3.11"
 
 [[package]]
 name = "agent-status"
-version = "0.1.35"
+version = "0.1.36"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "rich" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/90/40/dc08ec838d6a99e75c7346ac590506154059da0284dbcb17fc536dc5e239/agent_status-0.1.35.tar.gz", hash = "sha256:bdb3cb5952b263732f704a3135cccd503f10fbff0d099cb330cef4c9b425e2dd", size = 23154, upload-time = "2026-11-29T02:19:32.632Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/72/44/35bb47626aa6622ad2d5c24b3f3f26a5dc1976113ced2be8c6bebf1c26e5/agent_status-0.1.36.tar.gz", hash = "sha256:5838d856e4f75aaa4266092e489d7eb950fe7c34ab77b98a96114bfc33274c4b", size = 23427, upload-time = "2026-11-29T02:36:02.915Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c9/c1/c0c48fb133a88a28f8cf988d75c53972033f1451c84e50a609a8b136fd90/agent_status-0.1.35-py3-none-any.whl", hash = "sha256:25587a503553bf766cea43c956421ae95f9deabf224a9369754055ce67a56a13", size = 15128, upload-time = "2026-11-29T02:19:31.354Z" },
+    { url = "https://files.pythonhosted.org/packages/88/e5/9c7795fac3093dc3bc9ccc34fcf93449543d314580885c4f2e0e2ec863e6/agent_status-0.1.36-py3-none-any.whl", hash = "sha256:9a2365bd7ea81ddbcabc8ae0222b8ac7457d39de07e81290d1041ebd85379d1b", size = 15191, upload-time = "2026-11-29T02:36:01.839Z" },
 ]
 
 [[package]]
@@ -526,6 +526,7 @@ version = "0.3.2"
 source = { editable = "." }
 dependencies = [
     { name = "agent-status" },
+    { name = "tomlkit" },
 ]
 
 [package.dev-dependencies]
@@ -536,7 +537,10 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "agent-status", specifier = ">=0.1.35" }]
+requires-dist = [
+    { name = "agent-status", specifier = ">=0.1.36" },
+    { name = "tomlkit" },
+]
 
 [package.metadata.requires-dev]
 dev = [
@@ -769,6 +773,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/1c/03/e834bcd866f2f8a49a85eaff47340affa3bfa391ee9912a952a1faa68c7b/secretstorage-3.5.0.tar.gz", hash = "sha256:f04b8e4689cbce351744d5537bf6b1329c6fc68f91fa666f60a380edddcd11be", size = 19884, upload-time = "2025-11-23T19:02:53.191Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b7/46/f5af3402b579fd5e11573ce652019a67074317e18c1935cc0b4ba9b35552/secretstorage-3.5.0-py3-none-any.whl", hash = "sha256:0ce65888c0725fcb2c5bc0fdb8e5438eece02c523557ea40ce0703c266248137", size = 15554, upload-time = "2025-11-23T19:02:51.545Z" },
+]
+
+[[package]]
+name = "tomlkit"
+version = "0.15.3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/c9/85/4a7c68111c057a6498f5bc721ef93b388b420bb31d7020759f18a5f0c2ec/tomlkit-0.15.3.tar.gz", hash = "sha256:b3c3020ec1a4bd469d12e31fb4da938e7f6ba758cdbec3fd9047db63120eaf81", size = 204435, upload-time = "2026-11-24T07:21:10.422Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c3/49/6b0a22e69c844c0b18cb66c206bdd791693d0cf845badc5f84e6448f2192/tomlkit-0.15.3-py3-none-any.whl", hash = "sha256:a83ce6de3b648e68dd9b50aabadad749ba823eb58b1d026f3c0a283c4767a9c1", size = 55467, upload-time = "2026-11-24T07:21:11.239Z" },
 ]
 
 [[package]]

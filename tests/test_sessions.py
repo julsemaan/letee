@@ -84,7 +84,7 @@ class SSHResetTest(unittest.TestCase):
             self.assertIn("Warning: could not reset SSH master for dev", output.getvalue())
 
     def test_host_validation_prevents_ssh_invocation(self):
-        for host in ("-dev", "user@dev", "dev;true", ""):
+        for host in ("-dev", "user@-dev", "a@b@c", "dev;true", ""):
             with self.subTest(host=host), patch.object(sessions.subprocess, "run") as run:
                 with self.assertRaises(SystemExit):
                     sessions.reset_ssh_masters([host])
