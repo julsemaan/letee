@@ -538,7 +538,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agent-status" },
+    { name = "agent-status", specifier = ">=0.1.36" },
     { name = "tomlkit" },
 ]
 

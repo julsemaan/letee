@@ -23,8 +23,6 @@ Install letee on every machine where letee runs sessions, local or remote. Letee
 
 If you want to connect to machines remotely, you need OpenSSH (or SSH equivalent on your machine)
 
-Claude Code and Codex agent discovery needs Python 3.10 or newer on PATH on every machine running those agents, local or remote. Letee's bundled Python is private, so installing it doesn't cover this. See [agent discovery](docs/agent-discovery.md).
-
 ## Install and launch
 
 If you installed letee with pip or `uv tool install` before, uninstall it first (`pip uninstall letee agent-status` or `uv tool uninstall letee`). The script won't replace commands it didn't install.
@@ -75,7 +73,13 @@ After a reboot or a crash of `letee.inner`, letee brings its sessions back with 
 
 ## Configure agent discovery
 
-Use the [local agent discovery guide](https://github.com/julsemaan/letee/blob/main/docs/agent-discovery.md) to install agent-status for Claude Code, Codex, Pi, or OpenCode. It also explains where letee reads status files and how it matches agents to tmux panes.
+Install the agent-status plugin into every supported coding agent on PATH (Claude Code, Codex, Pi, and OpenCode):
+
+```sh
+letee agents install
+```
+
+Run it on each machine where your agents run, then restart them. In Codex, open `/hooks` and trust the agent-status hooks. The [agent discovery guide](https://github.com/julsemaan/letee/blob/main/docs/agent-discovery.md) has the manual steps for machines without letee. It also explains where letee reads status files and how it matches agents to tmux panes.
 
 ## Open the Agents view and jump to an agent
 

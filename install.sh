@@ -82,6 +82,7 @@ install() {
 		--python "$PYTHON_VERSION" \
 		--with-executables-from agent-status \
 		"letee${LETEE_VERSION:+==$LETEE_VERSION}"
+	say "to make your coding agents visible in letee, run: letee agents install"
 
 	case ":$PATH:" in
 	*":$BIN_DIR:"*) return ;;
