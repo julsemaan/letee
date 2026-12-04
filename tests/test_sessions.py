@@ -1727,8 +1727,11 @@ class TmuxOverlayFileTest(unittest.TestCase):
 
     def test_styles_on_the_terminal_background_keep_the_terminal_foreground(self):
         # A fixed light foreground on the terminal background is unreadable on light themes.
-        for option in ("popup-style", "menu-style"):
-            self.assertIn(f'set -g {option} "fg=default,bg=default"', self.overlay)
+        self.assertIn('set -g menu-style "fg=default,bg=default"', self.overlay)
+
+    def test_overlay_sets_no_popup_options(self):
+        # tmux next-3.9 removed the global popup options; the Find popup styles itself.
+        self.assertNotRegex(self.overlay, r"(?m)^\s*set\s+-\S+\s+popup-")
 
     def test_shipped_overlay_does_not_assign_status_left(self):
         for line in self.commands:

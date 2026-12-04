@@ -32,6 +32,7 @@ class FinderEntrypointsTest(unittest.TestCase):
         )
         run.assert_called_once_with(
             ["tmux", "-L", server_socket("work"), "display-popup", "-E", "-T", " Find ",
+             "-b", "rounded", "-s", "fg=default,bg=default", "-S", "fg=colour30",
              "-w", "100", "-h", "30", "-x", "C", "-y", "C",
              shlex.join([sys.executable, "-m", "letee", "-L", "work", "finder"])],
             text=True, capture_output=False, check=True, timeout=None,
