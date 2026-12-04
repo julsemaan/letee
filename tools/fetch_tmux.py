@@ -14,9 +14,11 @@ import tarfile
 import tempfile
 from urllib.request import urlopen
 
-TMUX_VERSION = "3.8"
+TMUX_VERSION = "next-3.9"         # what `tmux -V` reports after "tmux "
+TMUX_BUILD = "20261204-199cbdf8"  # version part of the asset file names
+RELEASE_TAG = "preview"           # for a stable release: TMUX_BUILD = TMUX_VERSION, RELEASE_TAG = f"v{TMUX_VERSION}"
 UPSTREAM_REPOSITORY = "https://github.com/tmux/tmux-builds"
-RELEASE_URL = f"{UPSTREAM_REPOSITORY}/releases/tag/v{TMUX_VERSION}"
+RELEASE_URL = f"{UPSTREAM_REPOSITORY}/releases/tag/{RELEASE_TAG}"
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PROVENANCE_FILENAME = "provenance.json"
 EXPECTED_LICENSES = frozenset(
@@ -38,7 +40,7 @@ class Artifact:
     vendor_path: str | None = None
 
 
-_RELEASE_BASE = f"{UPSTREAM_REPOSITORY}/releases/download/v{TMUX_VERSION}"
+_RELEASE_BASE = f"{UPSTREAM_REPOSITORY}/releases/download/{RELEASE_TAG}"
 
 
 def _artifact(filename: str, sha256: str, vendor_path: str | None = None) -> Artifact:
@@ -46,18 +48,18 @@ def _artifact(filename: str, sha256: str, vendor_path: str | None = None) -> Art
 
 
 def _binary_artifact(platform: str, sha256: str) -> Artifact:
-    return _artifact(f"tmux-{TMUX_VERSION}-{platform}.tar.gz", sha256, f"{platform}/tmux")
+    return _artifact(f"tmux-{TMUX_BUILD}-{platform}.tar.gz", sha256, f"{platform}/tmux")
 
 
 BINARY_ARTIFACTS = (
-    _binary_artifact("linux-x86_64", "147849ff18b62a8aa3d5d8f75dd07c3f9fdfad529f932236afdec838fc1d15e1"),
-    _binary_artifact("linux-arm64", "f399311b1159705e69839eaf4f6f68c8b8540dc3a8538b87c30dedb9c3c7fc23"),
-    _binary_artifact("macos-x86_64", "e7b92e51d9e9610ce80d1c477da1e6ff6a6398ea6b6b4d4ff7b19cf60f594555"),
-    _binary_artifact("macos-arm64", "ec926bbf28ddf55d0dc7c9791d43e03e251ddab392d763f7fbb38d4b8408d051"),
+    _binary_artifact("linux-x86_64", "89431ece2ae996731fcf5773f991216415be3b9bfddbd9f274c502598eb91179"),
+    _binary_artifact("linux-arm64", "a564e000f690cd60cad573e162af044e72f09d6e8d38357b39cfc058a67f7d95"),
+    _binary_artifact("macos-x86_64", "4fd278f4308ea0fb9693463b29402ce4859e7c6aa1e41fbf4c6e1de9c05a179c"),
+    _binary_artifact("macos-arm64", "dc8a2667178df536cf7e42b552b4586ab890800b6afab7ee2309161469449028"),
 )
 LICENSE_ARTIFACT = _artifact(
     "LICENSES.tar.gz",
-    "9c2c903970e8245e0c1abd20311534e6eb152bf2bde3e54af77821f09b81effc",
+    "0c3c14a166a0f4ee7155315d2685fd124f7deebd3a1201ed670fa17fa230cd58",
 )
 ARTIFACTS = BINARY_ARTIFACTS + (LICENSE_ARTIFACT,)
 
