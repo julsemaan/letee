@@ -30,6 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("cockpit", help="launch or attach cockpit")
     sub.add_parser("version", help="show letee version")
+    sub.add_parser("paste-image", help="save the laptop clipboard image and print its path")
     sub.add_parser("sidebar", help=argparse.SUPPRESS)
     sub.add_parser("finder", help=argparse.SUPPRESS)
     sub.add_parser("tmux-path", help=argparse.SUPPRESS)
@@ -238,6 +239,13 @@ def main(argv: list[str] | None = None) -> int:
         diagnostics.flush()
         os.execvpe(executable, [executable, *tmux_args], sessions.bundle_env())
     args = build_parser().parse_args(argv)
+    if args.command == "paste-image":
+        from . import clipboard
+        try:
+            return clipboard.paste_image()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"letee: image paste failed: {error}", file=sys.stderr)
+            return 1
     if args.command == "paste-bridge":
         from . import clipboard
         try:

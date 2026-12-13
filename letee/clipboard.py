@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+import base64
 import fcntl
 import hashlib
 import json
@@ -11,6 +12,7 @@ import re
 import secrets
 import shlex
 import signal
+import socket
 import stat
 import subprocess
 import tempfile
@@ -23,6 +25,10 @@ KEY_RE = re.compile(r"[a-f0-9]{32}")
 SOCKET_RE = re.compile(r"b-[a-f0-9]{16}\.sock")
 SETUP_TIMEOUT = 5
 STOP_TIMEOUT = 1
+PASTE_MAX_BYTES = 20 * 1024 * 1024
+PASTE_TIMEOUT = 10
+PASTE_IMAGE_DIR = Path(f"/tmp/letee-paste-images-{os.getuid()}")
+PASTE_IMAGE_EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
 
 
 def private_directory(path: Path) -> Path:
@@ -106,6 +112,106 @@ def daemon_path() -> Path:
     return Path.home() / ".pi/agent/packages/ssh-paste-image/daemon-cli.js"
 
 
+def paste_image() -> int:
+    """Save one clipboard image without Node, Pi, or profile helper files."""
+    from . import tmux
+    env = os.environ.copy()
+    if env.get("TMUX") and env.get("TMUX_PANE"):
+        result = subprocess.run(
+            [tmux.tmux_executable(), "-S", env["TMUX"].split(",", 1)[0],
+             "show-environment", "-t", env["TMUX_PANE"], "PI_PASTE_DIR"],
+            check=False, capture_output=True, text=True, timeout=config.load_timing().local_command_timeout,
+        )
+        if result.returncode or not result.stdout.startswith("PI_PASTE_DIR="):
+            raise ValueError("No clipboard bridge in this tmux session. Reattach through Letee")
+        env["PI_PASTE_DIR"] = result.stdout.removeprefix("PI_PASTE_DIR=").strip()
+    if not env.get("PI_PASTE_DIR"):
+        raise ValueError("No clipboard bridge. Run this command in a remote Letee pane")
+    data, extension = _request_paste_image(Path(env["PI_PASTE_DIR"]))
+    print(_save_pasted_image(data, extension))
+    return 0
+
+
+def _request_paste_image(directory: Path) -> tuple[bytes, str]:
+    if not directory.is_absolute() or os.path.realpath(directory, strict=True) != str(directory):
+        raise ValueError("Paste directory must be absolute and non-symlink")
+    private_directory(directory)
+    connection = _metadata(directory / "connection.json")
+    address = connection.get("socketPath")
+    if not isinstance(address, str) or "\0" in address or str(Path(address)) != address or Path(address).parent != directory:
+        raise ValueError("Paste socket must remain inside the private bridge directory")
+    info = Path(address).lstat()
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+        raise ValueError("Paste socket must be an owned non-symlink Unix socket")
+    request = json.dumps({"version": 1, "method": "paste.get", "token": connection["token"], "maxBytes": PASTE_MAX_BYTES}).encode() + b"\n"
+    # Image-only client: base64 plus bounded JSON metadata, not escaped clipboard text.
+    limit = 4 * ((PASTE_MAX_BYTES + 2) // 3) + 4096
+    frame = bytearray()
+    deadline = time.monotonic() + PASTE_TIMEOUT
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(PASTE_TIMEOUT)
+        client.connect(address)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Clipboard daemon timed out")
+        client.settimeout(remaining)
+        client.sendall(request)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Clipboard daemon timed out")
+            client.settimeout(remaining)
+            chunk = client.recv(min(65536, limit - len(frame) + 1))
+            if not chunk:
+                raise ValueError("Clipboard daemon closed before sending a complete response")
+            newline = chunk.find(b"\n")
+            frame.extend(chunk if newline < 0 else chunk[:newline])
+            if len(frame) > limit:
+                raise ValueError("Clipboard daemon response is too large")
+            if newline >= 0:
+                break
+    try:
+        response = json.loads(frame)
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid clipboard daemon JSON response") from None
+    if not isinstance(response, dict) or type(response.get("version")) is not int or response["version"] != 1 or type(response.get("ok")) is not bool:
+        raise ValueError("Invalid clipboard daemon response")
+    if not response["ok"]:
+        error = response.get("error")
+        message = error.replace(connection["token"], "[redacted]")[:512] if isinstance(error, str) else "Clipboard daemon returned an error"
+        raise ValueError(message)
+    payload = response.get("payload")
+    if not isinstance(payload, dict) or payload.get("kind") != "image":
+        raise ValueError("Clipboard does not contain an image")
+    mime = payload.get("mime")
+    encoded = payload.get("dataBase64")
+    length = payload.get("byteLength")
+    if not isinstance(mime, str) or mime not in PASTE_IMAGE_EXTENSIONS:
+        raise ValueError("Unsupported clipboard image MIME type")
+    if type(length) is not int or not 0 < length <= PASTE_MAX_BYTES or not isinstance(encoded, str) or not 0 < len(encoded) <= 4 * ((PASTE_MAX_BYTES + 2) // 3):
+        raise ValueError("Invalid or oversized clipboard image")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise ValueError("Invalid clipboard image base64") from None
+    if len(data) != length or base64.b64encode(data).decode("ascii") != encoded:
+        raise ValueError("Clipboard image byteLength or base64 mismatch")
+    return data, PASTE_IMAGE_EXTENSIONS[mime]
+
+
+def _save_pasted_image(data: bytes, extension: str) -> Path:
+    directory = private_directory(PASTE_IMAGE_DIR)
+    fd, name = tempfile.mkstemp(prefix="clipboard-", suffix=f".{extension}", dir=directory)
+    path = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(data)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return path
+
+
 def _stop(child: subprocess.Popen) -> None:
     if child.poll() is None:
         child.terminate()
@@ -144,6 +250,15 @@ def _defer_cancellation():
             signal.signal(signum, handler)
         if pending:
             signal.raise_signal(pending[0])
+
+
+def _cancel_forward(argv: list[str]) -> None:
+    with _defer_cancellation():
+        try:
+            subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=STOP_TIMEOUT, check=True)
+        except (OSError, subprocess.SubprocessError):
+            diagnostics.log("clipboard_forward_cleanup_failed")
 
 
 @contextmanager
@@ -196,8 +311,10 @@ def connection(target: Target, argv: list[str]):
             stage = "identity"
             key = connection_key(target)
             stage = "remote_prepare"
+            persistent = config.load_persistent_ssh()
             prepared = subprocess.run(
-                sessions.ssh_command("-o", "BatchMode=yes", argv[-2], sessions.remote_letee_command("paste-bridge", "prepare", key, base_json)),
+                sessions.ssh_command("-o", "BatchMode=yes", argv[-2], sessions.remote_letee_command("paste-bridge", "prepare", key, base_json),
+                                     persistent_ssh=persistent),
                 capture_output=True, text=True, timeout=SETUP_TIMEOUT, check=False,
             )
             directory = prepared.stdout.removesuffix("\n")
@@ -207,9 +324,32 @@ def connection(target: Target, argv: list[str]):
             remote_socket = f"{directory}/b-{secrets.token_hex(8)}.sock"
             env = shlex.join(["env", f"PI_PASTE_DIR={directory}", f"PI_PASTE_TOKEN={token}", f"PI_PASTE_SOCKET={remote_socket}"])
             command = sessions.remote_letee_command("paste-bridge", "attach", target.session, base_json, envelope[3])
-            attachment_argv = [argv[0], "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
-                               "-o", "ExitOnForwardFailure=yes", "-R", f"{remote_socket}:{local_socket}",
-                               *argv[1:-1], f"{env} {command}"]
+            forwarding = f"{remote_socket}:{local_socket}"
+            if persistent:
+                stage = "forwarding"
+                reason = "forward_failed"
+                settings = subprocess.run(
+                    sessions.ssh_command("-G", argv[-2], persistent_ssh=True),
+                    capture_output=True, text=True, timeout=SETUP_TIMEOUT, check=True,
+                )
+                control_path = next((line.removeprefix("controlpath ") for line in settings.stdout.splitlines()
+                                     if line.startswith("controlpath ")), "")
+                if not Path(control_path).is_absolute():
+                    raise ValueError
+                # -O also processes configured forwards. Use only the resolved master
+                # socket so cancel cannot remove unrelated SSH-config forwardings.
+                control = [argv[0], "-F", "/dev/null", "-S", control_path]
+                with _defer_cancellation():
+                    # Register first: timeout or cancellation may hide a successful request.
+                    resources.callback(_cancel_forward, [*control, "-O", "cancel", "-R", forwarding, argv[-2]])
+                    subprocess.run([*control, "-O", "forward", "-R", forwarding, argv[-2]],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   timeout=SETUP_TIMEOUT, check=True)
+                attachment_argv = [*argv[:-1], f"{env} {command}"]
+            else:
+                attachment_argv = [argv[0], "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
+                                   "-o", "ExitOnForwardFailure=yes", "-R", forwarding,
+                                   *argv[1:-1], f"{env} {command}"]
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             if isinstance(exc, subprocess.TimeoutExpired):
                 reason = "timeout"
@@ -224,11 +364,17 @@ def connection(target: Target, argv: list[str]):
 
 def _metadata(path: Path) -> dict:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd) as source:
+    with os.fdopen(fd, "rb") as source:
         info = os.fstat(source.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
             raise ValueError("Image paste metadata must be an owned private 0600 file")
-        data = json.loads(source.read(4096))
+        raw = source.read(4097)
+        if len(raw) > 4096:
+            raise ValueError("Image paste metadata exceeds 4096 bytes")
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise ValueError("Invalid image paste metadata JSON") from None
     if not isinstance(data, dict) or not isinstance(data.get("token"), str) or not re.fullmatch(r"[a-f0-9]{64}", data["token"]):
         raise ValueError("Invalid image paste metadata token")
     return data

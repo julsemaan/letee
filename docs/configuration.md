@@ -71,14 +71,31 @@ default; set `ssh_image_paste = false` on the laptop to disable it. Copy a scree
 remote Pi. The laptop needs Node.js and `wl-paste` or `xclip`; SSH must allow
 reverse Unix-socket forwarding.
 
+Outside Pi, run `letee paste-image` in a remote Letee Bash pane. It saves the image
+privately and prints its absolute path, so you can check it with:
+
+```sh
+image=$(letee paste-image) && file "$image"
+```
+
+The command uses Python's standard library. No Node.js, Pi, Docker, or profile
+helper files are needed on the remote host. Existing shells resolve the bridge
+from their current tmux session automatically. Text-only or empty clipboards and
+disconnected bridges return a nonzero status without printing clipboard contents.
+Saved host-side images remain in `/tmp` until you or the system removes them.
+
 Older remote letee versions still attach normally without image paste. A missing
 local daemon, failed preparation, or setup timeout also falls back before attachment.
 The debug log records `clipboard_fallback` with the target, setup stage, and reason.
 An interactive attachment that exits or fails is never retried automatically.
 
-The bridge uses a dedicated SSH transport, not a persistent discovery master.
-Switching hosts stops its local daemon. Each client, host, tmux server, and
-session has a private directory, with a fresh token and socket on each attachment.
+With `persistent_ssh = true`, the bridge and attachment reuse the managed SSH
+master. Each attachment registers its own reverse Unix-socket forward and cancels
+only that forward on exit or cancellation, leaving the master running. With
+`persistent_ssh = false`, the bridge keeps a dedicated SSH transport instead.
+Switching sessions stops the attachment's local daemon. Each client, host, tmux
+server, and session has a private directory, with a fresh token and socket on each
+attachment.
 Running Pi rereads this directory after reconnects. A different client gets a
 different directory. Only one image-paste attachment may own a remote tmux server
 at a time, even across different sessions. Concurrent owners are rejected; normal

@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from letee import clipboard, config
+from letee import clipboard, config, sessions
 from letee.names import Target
 
 
@@ -174,10 +174,15 @@ class ClipboardTest(unittest.TestCase):
                         self.fail("invalid envelope yielded")
                 child.assert_not_called()
 
-    def test_connection_is_dedicated_and_preserves_argv(self):
+    def remote_setup_result(self, command, **kwargs):
+        if "-G" in command:
+            return subprocess.CompletedProcess(command, 0, "controlpath /scratch/managed-master\n", "")
+        return subprocess.CompletedProcess(command, 0, f"/tmp/letee-paste-{os.getuid()}/{'c' * 32}\n", "")
+
+    def test_persistent_connection_reuses_master_and_cancels_exact_forward(self):
         target = Target("ssh", "s", "h")
         command = shlex.join(["env", "LETEE_PASTE_TMUX_BASE=" + self.base, "plain attach", "wrapped attach"])
-        argv = ["ssh", "-o", "ControlMaster=auto", "-t", "h", command]
+        argv = list(sessions.ssh_command("-t", "user@h", command, persistent_ssh=True, interactive=True))
         daemon = self.root / "daemon-cli.js"
         daemon.touch()
         process = unittest.mock.Mock()
@@ -189,24 +194,146 @@ class ClipboardTest(unittest.TestCase):
             self.assertIn("PI_PASTE_TOKEN", kwargs["env"])
             return process
         key = "a" * 32
-        directory = f"/tmp/letee-paste-{os.getuid()}/{'c' * 32}"
         with (patch.object(config, "load_ssh_image_paste", return_value=True),
+              patch.object(config, "load_persistent_ssh", return_value=True),
               patch.object(clipboard, "daemon_path", return_value=daemon),
               patch.object(clipboard, "connection_key", return_value=key),
               patch.object(clipboard.subprocess, "Popen", side_effect=start),
-              patch.object(clipboard.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, directory + "\n", "")) as run):
+              patch.object(clipboard.subprocess, "run", side_effect=self.remote_setup_result) as run):
             with clipboard.connection(target, argv) as actual:
-                self.assertEqual(actual[1:7], ["-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no"])
-                self.assertEqual(actual[-2], "h")
+                self.assertEqual(actual[:-1], argv[:-1])
+                self.assertIn("ControlPath=~/.ssh/letee-%C", actual)
+                self.assertNotIn("ControlPath=none", actual)
+                self.assertNotIn("-R", actual)
+                self.assertEqual(actual[-2], "user@h")
                 self.assertIn("PI_PASTE_DIR=", actual[-1])
                 self.assertIn("paste-bridge", actual[-1])
                 self.assertIn("wrapped attach", actual[-1])
-                self.assertIn("ExitOnForwardFailure=yes", actual)
-                self.assertIn("ControlMaster=auto", actual)
-                self.assertIn("BatchMode=yes", run.call_args.args[0])
-                self.assertGreater(run.call_args.kwargs["timeout"], 0)
+                self.assertIn("BatchMode=yes", run.call_args_list[0].args[0])
+                self.assertEqual(len(run.call_args_list), 3)
+                forward = run.call_args.args[0]
+                self.assertEqual(forward[:7], ["ssh", "-F", "/dev/null", "-S", "/scratch/managed-master", "-O", "forward"])
+                self.assertEqual(forward[-1], "user@h")
+                specification = forward[forward.index("-R") + 1]
+                remote, local = specification.split(":")
+                self.assertIn(f"PI_PASTE_SOCKET={remote}", actual[-1])
+                self.assertTrue(Path(local).is_socket())
+            cancel = run.call_args.args[0]
+            self.assertEqual(cancel, [*forward[:6], "cancel", *forward[7:]])
+            self.assertEqual(run.call_count, 4)
+            for call in run.call_args_list:
+                self.assertGreater(call.kwargs["timeout"], 0)
+            self.assertFalse(Path(local).exists())
             process.terminate.assert_called_once()
             process.wait.assert_called()
+
+    def test_nonpersistent_connection_keeps_dedicated_forward(self):
+        daemon = self.root / "daemon-cli.js"
+        daemon.touch()
+        child = unittest.mock.Mock()
+        child.poll.return_value = None
+        def start(command, **kwargs):
+            sock = socket.socket(socket.AF_UNIX)
+            sock.bind(command[-1])
+            self.addCleanup(sock.close)
+            return child
+        argv = ["ssh", "-t", "user@h", self.envelope()]
+        with (patch.object(config, "load_ssh_image_paste", return_value=True),
+              patch.object(config, "load_persistent_ssh", return_value=False),
+              patch.object(clipboard, "daemon_path", return_value=daemon),
+              patch.object(clipboard.subprocess, "Popen", side_effect=start),
+              patch.object(clipboard.subprocess, "run", side_effect=self.remote_setup_result) as run):
+            with clipboard.connection(Target("ssh", "s", "user@h"), argv) as actual:
+                self.assertEqual(actual[1:7], ["-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no"])
+                self.assertIn("ExitOnForwardFailure=yes", actual)
+                self.assertIn("-R", actual)
+                self.assertEqual(actual[-3:-1], argv[-3:-1])
+                self.assertIn("paste attach", actual[-1])
+            run.assert_called_once()
+            self.assertNotIn("ControlPath=~/.ssh/letee-%C", run.call_args.args[0])
+            child.terminate.assert_called_once()
+            child.wait.assert_called_once()
+
+    def test_forward_setup_failure_releases_before_plain_fallback(self):
+        daemon = self.root / "daemon-cli.js"
+        daemon.touch()
+        for failure in (subprocess.CalledProcessError(255, "secret"),
+                        subprocess.TimeoutExpired("secret", 5), OSError("secret")):
+            child = unittest.mock.Mock()
+            child.poll.return_value = None
+            def start(command, **kwargs):
+                sock = socket.socket(socket.AF_UNIX)
+                sock.bind(command[-1])
+                self.addCleanup(sock.close)
+                return child
+            def run(command, **kwargs):
+                if "forward" in command:
+                    raise failure
+                return self.remote_setup_result(command, **kwargs)
+            with (self.subTest(failure=type(failure).__name__),
+                  patch.object(config, "load_ssh_image_paste", return_value=True),
+                  patch.object(config, "load_persistent_ssh", return_value=True),
+                  patch.object(clipboard, "daemon_path", return_value=daemon),
+                  patch.object(clipboard.subprocess, "Popen", side_effect=start),
+                  patch.object(clipboard.subprocess, "run", side_effect=run) as execute,
+                  patch.object(clipboard.diagnostics, "log") as log):
+                argv = ["ssh", "h", self.envelope()]
+                with clipboard.connection(Target("ssh", "s", "h"), argv) as actual:
+                    self.assertEqual(actual, ["ssh", "h", "attach"])
+                    self.assertEqual(execute.call_count, 4)
+                    forward, cancel = [call.args[0] for call in execute.call_args_list[-2:]]
+                    self.assertEqual(cancel, [*forward[:6], "cancel", *forward[7:]])
+                    child.terminate.assert_called_once()
+                    child.wait.assert_called_once()
+                self.assertEqual(execute.call_count, 4)
+                self.assertNotIn("secret", str(log.call_args_list))
+                fallback = [call for call in log.call_args_list if call.args[0] == "clipboard_fallback"]
+                self.assertEqual(fallback[0].kwargs["stage"], "forwarding")
+
+    def test_signal_during_forward_acquisition_or_cleanup_releases_resources(self):
+        daemon = self.root / "daemon-cli.js"
+        daemon.touch()
+        for operation in ("forward", "cancel"):
+            child = unittest.mock.Mock()
+            child.poll.return_value = None
+            def start(command, **kwargs):
+                sock = socket.socket(socket.AF_UNIX)
+                sock.bind(command[-1])
+                self.addCleanup(sock.close)
+                return child
+            def run(command, **kwargs):
+                if operation in command:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return self.remote_setup_result(command, **kwargs)
+            with (self.subTest(operation=operation),
+                  patch.object(config, "load_ssh_image_paste", return_value=True),
+                  patch.object(config, "load_persistent_ssh", return_value=True),
+                  patch.object(clipboard, "daemon_path", return_value=daemon),
+                  patch.object(clipboard.subprocess, "Popen", side_effect=start),
+                  patch.object(clipboard.subprocess, "run", side_effect=run) as execute,
+                  patch.object(clipboard.diagnostics, "log") as log):
+                yields = 0
+                with self.assertRaises(SystemExit) as caught:
+                    with clipboard.connection(Target("ssh", "s", "h"), ["ssh", "h", self.envelope()]):
+                        yields += 1
+                self.assertEqual(caught.exception.code, 143)
+                self.assertEqual(yields, int(operation == "cancel"))
+                self.assertEqual(execute.call_count, 4)
+                self.assertEqual(execute.call_args.args[0][5:7], ["-O", "cancel"])
+                self.assertFalse(any(call.args[0] == "clipboard_fallback" for call in log.call_args_list))
+                child.terminate.assert_called_once()
+                child.wait.assert_called_once()
+
+    def test_cancel_failure_is_bounded_and_redacted(self):
+        for failure in (subprocess.CalledProcessError(255, "secret"),
+                        subprocess.TimeoutExpired("secret", 1), OSError("secret")):
+            with (self.subTest(failure=type(failure).__name__),
+                  patch.object(clipboard.subprocess, "run", side_effect=failure) as run,
+                  patch.object(clipboard.diagnostics, "log") as log):
+                clipboard._cancel_forward(["ssh", "secret"])
+                run.assert_called_once()
+                self.assertEqual(run.call_args.kwargs["timeout"], clipboard.STOP_TIMEOUT)
+                log.assert_called_once_with("clipboard_forward_cleanup_failed")
 
     def test_missing_daemon_falls_back_before_ssh(self):
         with (patch.object(config, "load_ssh_image_paste", return_value=True),
@@ -284,8 +411,8 @@ class ClipboardTest(unittest.TestCase):
                   patch.object(config, "load_ssh_image_paste", return_value=True),
                   patch.object(clipboard, "daemon_path", return_value=daemon),
                   patch.object(clipboard.subprocess, "Popen", side_effect=start),
-                  patch.object(clipboard.subprocess, "run", return_value=subprocess.CompletedProcess(
-                      [], 0, f"/tmp/letee-paste-{os.getuid()}/{'c' * 32}\n", "")) as prepare,
+                  patch.object(config, "load_persistent_ssh", return_value=True),
+                  patch.object(clipboard.subprocess, "run", side_effect=self.remote_setup_result) as prepare,
                   patch.object(clipboard.diagnostics, "log") as log):
                 yields = 0
                 with self.assertRaises(type(failure)):
@@ -293,7 +420,8 @@ class ClipboardTest(unittest.TestCase):
                         yields += 1
                         raise failure
                 self.assertEqual(yields, 1)
-                self.assertEqual(prepare.call_count, 1)
+                self.assertEqual(prepare.call_count, 4)
+                self.assertEqual(prepare.call_args.args[0][5:7], ["-O", "cancel"])
                 self.assertFalse(any(call.args[0] == "clipboard_fallback" for call in log.call_args_list))
                 child.terminate.assert_called_once()
                 child.wait.assert_called_once()
