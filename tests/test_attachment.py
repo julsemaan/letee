@@ -11,11 +11,19 @@ from pathlib import Path
 import termios
 import time
 import unittest
+from unittest.mock import patch
 
+from letee import attachment, clipboard
 from letee.names import Target
 
 
 class AttachmentTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.config_dir = directory.name
+        (Path(self.config_dir) / "config.toml").write_text("ssh_image_paste = false\n")
+
     def start(self, script, *, ascii_mode=False, runner_script=None, initial_input=b""):
         master, slave = pty.openpty()
         termios.tcsetwinsize(slave, (31, 97))
@@ -28,7 +36,7 @@ class AttachmentTests(unittest.TestCase):
             [sys.executable, "-m", "letee.attachment", "ssh:dev:work", "--",
              sys.executable, "-c", script],
             stdin=slave, stdout=slave, stderr=slave,
-            env={**os.environ, "LETEE_ASCII": "1" if ascii_mode else "0"},
+            env={**os.environ, "LETEE_ASCII": "1" if ascii_mode else "0", "LETEE_CONFIG_DIR": self.config_dir},
         )
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
@@ -55,6 +63,26 @@ class AttachmentTests(unittest.TestCase):
                 data += chunk
         self.assertIn(expected, data)
         return data
+
+    def test_optional_setup_fallback_runs_attachment_once_and_preserves_exit(self):
+        import json
+        import shlex
+        envelope = shlex.join(["env", "LETEE_PASTE_TMUX_BASE=" + json.dumps(["tmux", "-L", "letee.inner"]),
+                               "ordinary attachment", "paste attachment"])
+        target = Target("ssh", "work", "dev")
+        for outcome in (0, 1, SystemExit(143)):
+            with (self.subTest(outcome=outcome),
+                  patch.object(attachment.sys, "argv", ["attachment", target.format(), "--", "ssh", "dev", envelope]),
+                  patch.object(clipboard.config, "load_ssh_image_paste", return_value=True),
+                  patch.object(clipboard, "daemon_path", return_value=Path(self.config_dir) / "missing"),
+                  patch.object(attachment, "run", side_effect=[outcome]) as run):
+                if isinstance(outcome, SystemExit):
+                    with self.assertRaises(SystemExit) as cancelled:
+                        attachment.main()
+                    self.assertEqual(cancelled.exception.code, 143)
+                else:
+                    self.assertEqual(attachment.main(), outcome)
+                run.assert_called_once_with(target, ["ssh", "dev", "ordinary attachment"])
 
     def test_fast_output_has_no_waiting_flash_and_preserves_exit(self):
         process, master, slave, original = self.start("print('connected', flush=True); raise SystemExit(7)")

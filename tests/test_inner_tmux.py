@@ -22,6 +22,10 @@ from tests import disable_session_restore
 
 def setUpModule():
     disable_session_restore()
+    for name, value in (("_attach_features", "clipboard"), ("load_ssh_image_paste", False)):
+        patcher = patch.object(sessions, name, return_value=value)
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
 
 
 LOCAL_TMUX = "/opt/letee/bundle/tmux"

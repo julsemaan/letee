@@ -24,9 +24,10 @@ DEFAULT_SIDEBAR_COLLAPSE_MODE = "compact"
 DEFAULT_STATUS_TIMEOUT = 5
 DEFAULT_AGENT_PANEL_RESIZE_STEP = 5
 DEFAULT_PERSISTENT_SSH = True
+DEFAULT_SSH_IMAGE_PASTE = True
 DEFAULT_TMUX_CONFIG_OVERLAY = True
 DEFAULT_SESSION_RESTORE = True
-CONFIG_TEXT = f'hosts = []\nprefix = "{DEFAULT_PREFIX}"\nsidebar_width = {DEFAULT_SIDEBAR_WIDTH}\nsidebar_collapse_mode = "{DEFAULT_SIDEBAR_COLLAPSE_MODE}"\nstatus_timeout = {DEFAULT_STATUS_TIMEOUT}\nagent_panel_resize_step = {DEFAULT_AGENT_PANEL_RESIZE_STEP}\npersistent_ssh = true\ntmux_config_overlay = true\nsession_restore = true\n'
+CONFIG_TEXT = f'hosts = []\nprefix = "{DEFAULT_PREFIX}"\nsidebar_width = {DEFAULT_SIDEBAR_WIDTH}\nsidebar_collapse_mode = "{DEFAULT_SIDEBAR_COLLAPSE_MODE}"\nstatus_timeout = {DEFAULT_STATUS_TIMEOUT}\nagent_panel_resize_step = {DEFAULT_AGENT_PANEL_RESIZE_STEP}\npersistent_ssh = true\nssh_image_paste = {str(DEFAULT_SSH_IMAGE_PASTE).lower()}\ntmux_config_overlay = true\nsession_restore = true\n'
 
 
 @dataclass(frozen=True)
@@ -412,6 +413,15 @@ def load_persistent_ssh() -> bool:
         diagnostics.error(handling="exit", reason="invalid_persistent_ssh")
         raise SystemExit(f"Invalid config {cfg}: persistent_ssh must be a boolean")
     return persistent
+
+
+def load_ssh_image_paste() -> bool:
+    cfg, data = _load_config()
+    enabled = data.get("ssh_image_paste", DEFAULT_SSH_IMAGE_PASTE)
+    if not isinstance(enabled, bool):
+        diagnostics.error(handling="exit", reason="invalid_ssh_image_paste")
+        raise SystemExit(f"Invalid config {cfg}: ssh_image_paste must be a boolean")
+    return enabled
 
 
 def load_tmux_config_overlay() -> bool:

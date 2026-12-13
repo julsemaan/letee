@@ -8,11 +8,13 @@ import pty
 import select
 import shlex
 import signal
+import subprocess
 import sys
 import termios
 import time
 import tty
 
+from . import clipboard
 from .names import Target, parse_target
 
 FRAME_INTERVAL = 0.1
@@ -161,7 +163,13 @@ def run(target: Target, argv: list[str]) -> int:
 
 def main() -> int:
     target = parse_target(sys.argv[1])
-    return run(target, sys.argv[3:])
+    try:
+        with clipboard.connection(target, sys.argv[3:]) as argv:
+            return run(target, argv)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # SSH argv contains a per-connection secret. Never print exception arguments.
+        print("letee: image paste transport failed. Check the local daemon and remote letee installation.", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

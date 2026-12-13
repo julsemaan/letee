@@ -22,6 +22,20 @@ class ConfigTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
+    def test_ssh_image_paste_defaults_enabled_and_allows_opt_out(self):
+        self.assertTrue(config.load_ssh_image_paste())
+        self.assertIn("ssh_image_paste = true", config.CONFIG_TEXT)
+        self.write_config("hosts = []\n")
+        self.assertTrue(config.load_ssh_image_paste())
+        self.write_config("ssh_image_paste = false\n")
+        self.assertFalse(config.load_ssh_image_paste())
+        self.write_config("ssh_image_paste = true\n")
+        self.assertTrue(config.load_ssh_image_paste())
+        for value in ('"true"', "1", "[]"):
+            self.write_config(f"ssh_image_paste = {value}\n")
+            with self.assertRaisesRegex(SystemExit, "ssh_image_paste must be a boolean"):
+                config.load_ssh_image_paste()
+
     def test_invalid_config_reports_safe_exit_decision(self):
         cases = (
             ('prefix = "secret value"', config.load_prefix),

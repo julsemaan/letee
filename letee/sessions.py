@@ -23,7 +23,7 @@ import time
 
 from . import diagnostics, resurrect, tmux
 from .config import (
-    load_persistent_ssh, load_session_restore, load_timing, load_tmux_config_overlay, remote_tmux_cache_path,
+    load_persistent_ssh, load_session_restore, load_ssh_image_paste, load_timing, load_tmux_config_overlay, remote_tmux_cache_path,
 )
 from .names import INNER_SERVER_SOCKET, SESSION_ID_RE, PaneTarget, Target, WindowTarget, validate_host, validate_session_name
 
@@ -670,13 +670,32 @@ def _overlay_source(target: Target) -> str:
     return REMOTE_OVERLAY_PATH if target.kind == "ssh" else shlex.quote(str(OVERLAY_FILE))
 
 
-def _remote_attach_command(target: Target, command: str, *, overlay: bool) -> str:
+def _remote_attach_command(
+    target: Target, command: str, *, overlay: bool, tmux_base: tuple[str, ...] | None = None,
+    paste_command: str | None = None,
+) -> str:
+    paste_command = command if paste_command is None else paste_command
     if overlay:
         with diagnostics.operation("sessions.overlay_install"):
             # Only the installer reads the pipe; attachment keeps the terminal stdin.
             contents = shlex.quote(OVERLAY_FILE.read_text())
-            command = f"printf %s {contents} | ( {_SSH_INSTALL_OVERLAY} ) && {command}"
+            prefix = f"printf %s {contents} | ( {_SSH_INSTALL_OVERLAY} ) && "
+            command = prefix + command
+            paste_command = prefix + paste_command
+    if load_ssh_image_paste():
+        base_json = json.dumps(tmux_base or inner_argv(target.host))
+        # Internal metadata, decoded by clipboard.connection before SSH execution.
+        command = shlex.join(("env", f"LETEE_PASTE_TMUX_BASE={base_json}", command, paste_command))
     return shlex.join(ssh_command("-t", target.host or "", command, interactive=True))
+
+
+def _attach_features() -> str:
+    """Preserve clipboard support and forward only advertised hyperlink support."""
+    try:
+        features = tmux.out("display-message", "-p", "#{client_termfeatures}")
+    except (OSError, SystemExit, subprocess.SubprocessError):
+        return "clipboard"
+    return "clipboard,hyperlinks" if "hyperlinks" in features.split(",") else "clipboard"
 
 
 @_session_operation("sessions.attach_command")
@@ -691,21 +710,25 @@ def attach_command(
     restore = not attach_only and load_session_restore()
     if restore and target.kind == "local":
         resurrect.ensure_restored()
-    command = f"{shell_join(inner_argv(target.host, '-T', 'clipboard'))} {action}"
+    prefix = shell_join(inner_argv(target.host, '-T', _attach_features()))
+    commands = [f"{prefix} {action}"]
+    if target.kind == "ssh" and not attach_only and load_ssh_image_paste():
+        commands.append(commands[0] + ' -e "PI_PASTE_DIR=$PI_PASTE_DIR"')
     if overlay:
-        command += f" \\; source-file {_overlay_source(target)}"
+        commands = [f"{command} \\; source-file {_overlay_source(target)}" for command in commands]
     if target.kind == "local":
-        return f"env -u TMUX {command}"
+        return f"env -u TMUX {commands[0]}"
     if require_ready:
         probe = shell_join(inner_argv(target.host, "show", "-gqv", resurrect.READY_OPTION))
         exists = shell_join(inner_argv(target.host, "has-session", "-t", "=" + target.session))
         # A failed fast attach uses the normal launch-scoped pane-death recovery.
-        command = (f'if ready=$({probe} 2>/dev/null) && [ "$ready" = 1 ] && {exists} 2>/dev/null; '
-                   f'then {command}; else exit 75; fi')
+        commands = [(f'if ready=$({probe} 2>/dev/null) && [ "$ready" = 1 ] && {exists} 2>/dev/null; '
+                     f'then {command}; else exit 75; fi') for command in commands]
     if restore:
         # An old remote letee fails the guard; attachment must still run.
-        command = f"{{ {{ {resurrect.remote_guard(target.host or '')}; }} </dev/null >/dev/null 2>&1; {command}; }}"
-    return _remote_attach_command(target, command, overlay=overlay)
+        guard = resurrect.remote_guard(target.host or '')
+        commands = [f"{{ {{ {guard}; }} </dev/null >/dev/null 2>&1; {command}; }}" for command in commands]
+    return _remote_attach_command(target, commands[0], overlay=overlay, paste_command=commands[-1])
 
 
 @_session_operation("sessions.pane_attach_command")
@@ -720,10 +743,13 @@ def pane_attach_command(pane_target: PaneTarget, *, overlay: bool | None = None)
         f"select-pane -t {shlex.quote(pane_target.pane_id)}",
         f"attach-session -t {shlex.quote(target.session)}",
     )
-    command = f"{shell_join(socket_argv(target.host, pane_target.socket_path))} " + " \\; ".join(parts)
+    command = f"{shell_join(socket_argv(target.host, pane_target.socket_path, '-T', _attach_features()))} " + " \\; ".join(parts)
     if target.kind == "local":
         return f"env -u TMUX {command}"
-    return _remote_attach_command(target, command, overlay=overlay)
+    return _remote_attach_command(
+        target, command, overlay=overlay,
+        tmux_base=socket_argv(target.host, pane_target.socket_path),
+    )
 
 
 def _existing_attach_command(
@@ -752,12 +778,12 @@ def _existing_attach_command(
         parts.append(f"select-window -t {shlex.quote(session_id + ':' + window_id)}")
     if pane_id:
         parts.append(f"select-pane -t {shlex.quote(session_id + ':' + window_id + '.' + pane_id)}")
-    parts.append(f"attach-session -t {shlex.quote(session_id)}")
+    parts.append(f"-T {_attach_features()} attach-session -t {shlex.quote(session_id)}")
     # Separate tmux invocations stop on failed selection, unlike tmux command queues.
     command = " && ".join(f"{prefix} {part}" for part in parts)
     if target.kind == "local":
         return command
-    return _remote_attach_command(target, command, overlay=overlay)
+    return _remote_attach_command(target, command, overlay=overlay, tmux_base=base)
 
 
 def validate_destination(

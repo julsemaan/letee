@@ -23,6 +23,7 @@ sidebar_collapse_mode = "compact"
 status_timeout = 5
 agent_panel_resize_step = 5
 persistent_ssh = true
+ssh_image_paste = true
 tmux_config_overlay = true
 session_restore = true
 
@@ -54,12 +55,40 @@ The `LETEE_CONFIG_DIR` environment variable can override `~/.config/letee` when 
 | `status_timeout` | `5` | Number of seconds that sidebar feedback remains visible. It must be a positive integer. |
 | `agent_panel_resize_step` | `5` | Percentage points changed by `[` and `]`. It must be an integer from 1 through 100. |
 | `persistent_ssh` | `true` | Enables letee's OpenSSH connection reuse options. |
+| `ssh_image_paste` | `true` | Tries the profile's SSH clipboard bridge for each remote attachment. Requires the hardened `ssh-paste-image` package on the laptop and bridge support in remote letee. Falls back to ordinary attachment if optional setup fails. |
 | `tmux_config_overlay` | `true` | Sources letee's tmux settings on managed local and remote tmux servers. |
 | `session_restore` | `true` | Saves `letee.inner` sessions and restores them after a restart. See [restore after a restart](https://github.com/julsemaan/letee/blob/main/docs/usage.md#restore-after-a-restart). The local cockpit's setting applies to remote hosts too. |
 
 `agent_panel_resize_step` affects the current sidebar process only. With the default, `[` and `]` change the Agents share from `40%` to `45%` to `50%`. Rerun `letee` after changing configuration other than `hosts`.
 
 Configuration, hosts, prefix, dimensions, timeout, and SSH settings are shared by named cockpits. Tracked sessions, their order, active target, alerts, and cockpit panes are isolated per outer server. See the [usage reference](https://github.com/julsemaan/letee/blob/main/docs/usage.md) for the server and persistence model.
+
+## Remote image paste
+
+With the [profile integration](https://github.com/julsemaan/profile/blob/master/profile/pi-terminal.md)
+installed on both machines, start a fresh cockpit. Image paste is enabled by
+default; set `ssh_image_paste = false` on the laptop to disable it. Copy a screenshot, then use `/ssh-paste` or Alt+Shift+V inside
+remote Pi. The laptop needs Node.js and `wl-paste` or `xclip`; SSH must allow
+reverse Unix-socket forwarding.
+
+Older remote letee versions still attach normally without image paste. A missing
+local daemon, failed preparation, or setup timeout also falls back before attachment.
+The debug log records `clipboard_fallback` with the target, setup stage, and reason.
+An interactive attachment that exits or fails is never retried automatically.
+
+The bridge uses a dedicated SSH transport, not a persistent discovery master.
+Switching hosts stops its local daemon. Each client, host, tmux server, and
+session has a private directory, with a fresh token and socket on each attachment.
+Running Pi rereads this directory after reconnects. A different client gets a
+different directory. Only one image-paste attachment may own a remote tmux server
+at a time, even across different sessions. Concurrent owners are rejected; normal
+session and host switching releases ownership.
+Renaming a session changes its identity; restart Pi after reattaching that session.
+
+Enabling this grants the remote sandbox clipboard-read permission. The extension
+reads only on explicit paste actions, but any process with its socket and token
+can request clipboard contents. Only images and text are supported, not files
+listed in the clipboard. Ordinary terminal text paste is unchanged.
 
 ## Timing
 
@@ -245,6 +274,10 @@ Disabling the overlay stops future application but cannot undo settings already 
 ## Moving from older letee versions
 
 Older letee versions used the ordinary tmux default server for inner sessions. Those sessions keep running, but current letee neither discovers nor changes them. The Add session screen searches all sessions discovered on each host's `letee.inner`, including sessions already tracked by the current server. Letee automatically creates tracked names from older versions on `letee.inner` when their host is reachable. These are new sessions, not migrations of the old sessions or their processes. Overlay settings previously applied to the default server remain there until that server restarts or reloads its configuration.
+
+## Hyperlinks
+
+In Ghostty, use Ctrl+Shift+click to open a link when tmux mouse mode is enabled. For local and SSH attachments, letee forwards the `hyperlinks` capability only when the outer tmux client reports it in `client_termfeatures`. Otherwise it keeps the existing `clipboard` declaration. This does not change terminal capability settings on running servers. The full Ghostty path has not been verified.
 
 ## Clipboard
 

@@ -3525,7 +3525,7 @@ class AgentSidebarTest(OperationTestCase):
         _assert_deferred_switch(self, switch, pane.target, "id")
         self.assertEqual(
             switch.call_args.args[1](),
-            "env -u TMUX tmux -S /tmp/tmux select-window -t work:@1 \\; select-pane -t %2 \\; attach-session -t work",
+            "env -u TMUX tmux -S /tmp/tmux -T clipboard select-window -t work:@1 \\; select-pane -t %2 \\; attach-session -t work",
         )
         self.assertEqual(state.status, "")
         self.assertIsNone(state.status_deadline)
@@ -3543,7 +3543,7 @@ class AgentSidebarTest(OperationTestCase):
             attach, pane_attach = (call.args[1]() for call in switch.call_args_list)
 
         self.assertIn(f"tmux -L letee.inner -T clipboard new-session -A -s work \\; source-file {source}", attach)
-        self.assertIn(f"tmux -S /tmp/tmux source-file {source} \\; select-window -t work:@1", pane_attach)
+        self.assertIn(f"tmux -S /tmp/tmux -T clipboard source-file {source} \\; select-window -t work:@1", pane_attach)
 
     def test_kill_agent_refreshes_discovery_without_changing_favorites(self):
         target = Target("local", "work")

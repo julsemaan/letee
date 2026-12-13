@@ -33,6 +33,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("sidebar", help=argparse.SUPPRESS)
     sub.add_parser("finder", help=argparse.SUPPRESS)
     sub.add_parser("tmux-path", help=argparse.SUPPRESS)
+    paste = sub.add_parser("paste-bridge", help=argparse.SUPPRESS)
+    paste_sub = paste.add_subparsers(dest="paste_action", required=True)
+    paste_prepare = paste_sub.add_parser("prepare")
+    paste_prepare.add_argument("key")
+    paste_prepare.add_argument("tmux_base_json")
+    paste_attach = paste_sub.add_parser("attach")
+    paste_attach.add_argument("session")
+    paste_attach.add_argument("tmux_base_json")
+    paste_attach.add_argument("attach_command")
     sub.add_parser("resurrect", help=argparse.SUPPRESS).add_argument("action", choices=("restore", "save", "forget"))
     sub.add_parser("tmux", help="run letee's tmux with the given arguments", add_help=False)
     sub.add_parser("find-work", help="find a session, window, pane, or agent")
@@ -229,6 +238,17 @@ def main(argv: list[str] | None = None) -> int:
         diagnostics.flush()
         os.execvpe(executable, [executable, *tmux_args], sessions.bundle_env())
     args = build_parser().parse_args(argv)
+    if args.command == "paste-bridge":
+        from . import clipboard
+        try:
+            if args.paste_action == "prepare":
+                print(clipboard.prepare(args.key, args.tmux_base_json))
+                return 0
+            return clipboard.attach(args.session, args.tmux_base_json, args.attach_command)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # Helper subprocess arguments and metadata can contain the token.
+            print("letee: image paste bridge failed. Check private directories and concurrent attachments.", file=sys.stderr)
+            return 1
     if args.command == "version":
         print(__version__)
         return 0

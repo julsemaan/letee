@@ -257,12 +257,12 @@ class SessionOperationsTest(unittest.TestCase):
         with patch("letee.sessions.load_tmux_config_overlay", return_value=False):
             self.assertEqual(
                 pane_attach_command(local),
-                "env -u TMUX tmux -S '/tmp/tmux socket' select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work",
+                "env -u TMUX tmux -S '/tmp/tmux socket' -T clipboard select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work",
             )
             with patch("letee.sessions.load_persistent_ssh", return_value=True):
                 self.assertEqual(
                     pane_attach_command(remote),
-                    "ssh -o ConnectTimeout=2 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o AddKeysToAgent=yes -o ControlMaster=no -o 'ControlPath=~/.ssh/letee-%C' -t dev 'tmux -S '\"'\"'/tmp/tmux socket'\"'\"' select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work'",
+                    "ssh -o ConnectTimeout=2 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o AddKeysToAgent=yes -o ControlMaster=no -o 'ControlPath=~/.ssh/letee-%C' -t dev 'tmux -S '\"'\"'/tmp/tmux socket'\"'\"' -T clipboard select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work'",
                 )
 
     def test_kill_agent_local_signals_foreground_group_not_pane_shell(self):
@@ -700,7 +700,7 @@ class SessionDiagnosticsTest(unittest.TestCase):
                         self.subTest(error=type(failure).__name__),
                         patch("letee.diagnostics.get_diagnostics", return_value=logger),
                         patch.object(sessions, "ssh_command", return_value=("ssh",)),
-                        patch.object(Path, "read_text", side_effect=failure),
+                        patch.object(sessions, "OVERLAY_FILE", Mock(read_text=Mock(side_effect=failure))),
                         patch.object(sessions.subprocess, "run") as run,
                         self.assertRaises(type(failure)) as raised,
                     ):
@@ -1373,7 +1373,7 @@ class TmuxOverlayTest(unittest.TestCase):
             )
             self.assertEqual(
                 pane_attach_command(PaneTarget(Target("local", "work"), "@3", "%7", "/tmp/tmux socket")),
-                f"env -u TMUX tmux -S '/tmp/tmux socket' source-file {source} \\; select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work",
+                f"env -u TMUX tmux -S '/tmp/tmux socket' -T clipboard source-file {source} \\; select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work",
             )
             with patch("letee.sessions.subprocess.run") as run:
                 create(Target("local", "work"))
@@ -1402,11 +1402,11 @@ class TmuxOverlayTest(unittest.TestCase):
             )
             self.assertEqual(
                 pane_attach_command(local),
-                "env -u TMUX tmux -S '/tmp/tmux socket' select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work",
+                "env -u TMUX tmux -S '/tmp/tmux socket' -T clipboard select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work",
             )
             self.assertEqual(
                 pane_attach_command(remote),
-                "ssh -o ConnectTimeout=2 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o AddKeysToAgent=yes -o ControlMaster=no -o 'ControlPath=~/.ssh/letee-%C' -t dev 'tmux -S '\"'\"'/tmp/tmux socket'\"'\"' select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work'",
+                "ssh -o ConnectTimeout=2 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o AddKeysToAgent=yes -o ControlMaster=no -o 'ControlPath=~/.ssh/letee-%C' -t dev 'tmux -S '\"'\"'/tmp/tmux socket'\"'\"' -T clipboard select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work'",
             )
             create(Target("local", "work"))
             create(Target("ssh", "work", "dev"))
