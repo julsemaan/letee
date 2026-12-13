@@ -88,6 +88,8 @@ Older remote letee versions still attach normally without image paste. A missing
 local daemon, failed preparation, or setup timeout also falls back before attachment.
 The debug log records `clipboard_fallback` with the target, setup stage, and reason.
 An interactive attachment that exits or fails is never retried automatically.
+Local daemon startup overlaps remote preparation. Update the remote installation
+as well to use the lightweight preparation path.
 
 With `persistent_ssh = true`, the bridge and attachment reuse the managed SSH
 master. Each attachment registers its own reverse Unix-socket forward and cancels

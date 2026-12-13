@@ -20,8 +20,9 @@ import time
 
 from . import config, diagnostics
 from .names import Target
+from .paste_paths import KEY_RE, paste_root, private_directory, server_socket, tmux_base
+from .paste_paths import prepare as prepare
 
-KEY_RE = re.compile(r"[a-f0-9]{32}")
 SOCKET_RE = re.compile(r"b-[a-f0-9]{16}\.sock")
 SETUP_TIMEOUT = 5
 STOP_TIMEOUT = 1
@@ -29,17 +30,6 @@ PASTE_MAX_BYTES = 20 * 1024 * 1024
 PASTE_TIMEOUT = 10
 PASTE_IMAGE_DIR = Path(f"/tmp/letee-paste-images-{os.getuid()}")
 PASTE_IMAGE_EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}
-
-
-def private_directory(path: Path) -> Path:
-    try:
-        path.mkdir(mode=0o700)
-    except FileExistsError:
-        pass
-    info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-        raise ValueError("Image paste requires an owned, non-symlink private 0700 directory")
-    return path
 
 
 def connection_key(target: Target) -> str:
@@ -66,38 +56,6 @@ def connection_key(target: Target) -> str:
         if not re.fullmatch(r"[a-f0-9]{64}", client):
             raise ValueError("Invalid image paste client ID")
     return hashlib.sha256((client + target.format()).encode()).hexdigest()[:32]
-
-
-def tmux_base(value: str) -> list[str]:
-    base = json.loads(value)
-    if not isinstance(base, list) or not base or not all(isinstance(arg, str) and arg and "\0" not in arg for arg in base):
-        raise ValueError("Invalid image paste tmux command")
-    selectors = [index for index, arg in enumerate(base[1:], 1) if arg in ("-S", "-L")]
-    if len(selectors) != 1 or selectors[0] + 1 >= len(base):
-        raise ValueError("Image paste requires one explicit tmux server")
-    return base
-
-
-def server_socket(base: list[str]) -> Path:
-    index = next(index for index, arg in enumerate(base[1:], 1) if arg in ("-S", "-L"))
-    value = base[index + 1]
-    if base[index] == "-S":
-        return Path(value).resolve()
-    if value in (".", "..") or "/" in value:
-        raise ValueError("Invalid image paste tmux server name")
-    return (Path(os.environ.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{os.getuid()}" / value).resolve()
-
-
-def paste_root() -> Path:
-    return private_directory(Path(f"/tmp/letee-paste-{os.getuid()}"))
-
-
-def prepare(key: str, tmux_base_json: str) -> Path:
-    if not KEY_RE.fullmatch(key):
-        raise ValueError("Invalid image paste key, expected 32 lowercase hexadecimal characters")
-    server = server_socket(tmux_base(tmux_base_json))
-    identity = hashlib.sha256((key + str(server)).encode()).hexdigest()[:32]
-    return private_directory(paste_root() / identity)
 
 
 def validate_remote_directory(value: str) -> Path:
@@ -253,11 +211,12 @@ def _defer_cancellation():
 
 
 def _cancel_forward(argv: list[str]) -> None:
-    with _defer_cancellation():
+    with _defer_cancellation(), diagnostics.operation("clipboard.forward_cancel") as cleanup:
         try:
             subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=STOP_TIMEOUT, check=True)
         except (OSError, subprocess.SubprocessError):
+            cleanup.outcome = "failed"
             diagnostics.log("clipboard_forward_cleanup_failed")
 
 
@@ -277,87 +236,96 @@ def connection(target: Target, argv: list[str]):
     stage = "daemon"
     reason = "setup_failed"
     with _cancellation(), ExitStack() as resources:
-        try:
-            daemon = daemon_path()
-            if not daemon.is_file():
-                reason = "daemon_missing"
-                raise ValueError
-            scratch = resources.enter_context(tempfile.TemporaryDirectory(prefix="lp-", dir="/tmp"))
-            local_socket = Path(scratch) / "s.sock"
-            token = secrets.token_hex(32)
-            with _defer_cancellation():
-                child = subprocess.Popen(
-                    ["node", str(daemon), str(local_socket)],
-                    env={**os.environ, "PI_PASTE_TOKEN": token},
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    close_fds=True,
-                )
-                resources.callback(_stop, child)
-            deadline = time.monotonic() + SETUP_TIMEOUT
-            while True:
-                if child.poll() is not None:
-                    reason = "daemon_exited"
-                    raise ValueError
-                try:
-                    ready = stat.S_ISSOCK(local_socket.lstat().st_mode)
-                except FileNotFoundError:
-                    ready = False
-                if ready:
-                    break
-                if time.monotonic() >= deadline:
+        with diagnostics.operation("clipboard.setup", target=target.format()) as setup:
+            try:
+                with diagnostics.operation("clipboard.daemon"):
+                    daemon = daemon_path()
+                    if not daemon.is_file():
+                        reason = "daemon_missing"
+                        raise ValueError
+                    scratch = resources.enter_context(tempfile.TemporaryDirectory(prefix="lp-", dir="/tmp"))
+                    local_socket = Path(scratch) / "s.sock"
+                    token = secrets.token_hex(32)
+                    with _defer_cancellation():
+                        child = subprocess.Popen(
+                            ["node", str(daemon), str(local_socket)],
+                            env={**os.environ, "PI_PASTE_TOKEN": token},
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            close_fds=True,
+                        )
+                        resources.callback(_stop, child)
+                    deadline = time.monotonic() + SETUP_TIMEOUT
+                stage = "identity"
+                with diagnostics.operation("clipboard.identity"):
+                    key = connection_key(target)
+                stage = "remote_prepare"
+                with diagnostics.operation("clipboard.remote_prepare"):
+                    persistent = config.load_persistent_ssh()
+                    prepared = subprocess.run(
+                        sessions.ssh_command("-o", "BatchMode=yes", argv[-2], sessions.remote_letee_command("paste-bridge", "prepare", key, base_json),
+                                             persistent_ssh=persistent),
+                        capture_output=True, text=True, timeout=SETUP_TIMEOUT, check=False,
+                    )
+                    directory = prepared.stdout.removesuffix("\n")
+                    if prepared.returncode or not re.fullmatch(r"/tmp/letee-paste-[0-9]+/[a-f0-9]{32}", directory):
+                        reason = "prepare_failed" if prepared.returncode else "invalid_directory"
+                        raise ValueError
+                stage = "daemon"
+                with diagnostics.operation("clipboard.daemon_wait"):
+                    while True:
+                        if child.poll() is not None:
+                            reason = "daemon_exited"
+                            raise ValueError
+                        try:
+                            ready = stat.S_ISSOCK(local_socket.lstat().st_mode)
+                        except FileNotFoundError:
+                            ready = False
+                        if ready:
+                            break
+                        if time.monotonic() >= deadline:
+                            reason = "timeout"
+                            raise ValueError
+                        time.sleep(0.02)
+                remote_socket = f"{directory}/b-{secrets.token_hex(8)}.sock"
+                env = shlex.join(["env", f"PI_PASTE_DIR={directory}", f"PI_PASTE_TOKEN={token}", f"PI_PASTE_SOCKET={remote_socket}"])
+                command = sessions.remote_letee_command("paste-bridge", "attach", target.session, base_json, envelope[3])
+                forwarding = f"{remote_socket}:{local_socket}"
+                if persistent:
+                    stage = "forwarding"
+                    reason = "forward_failed"
+                    with diagnostics.operation("clipboard.control_path"):
+                        settings = subprocess.run(
+                            sessions.ssh_command("-G", argv[-2], persistent_ssh=True),
+                            capture_output=True, text=True, timeout=SETUP_TIMEOUT, check=True,
+                        )
+                        control_path = next((line.removeprefix("controlpath ") for line in settings.stdout.splitlines()
+                                             if line.startswith("controlpath ")), "")
+                        if not Path(control_path).is_absolute():
+                            raise ValueError
+                    # -O also processes configured forwards. Use only the resolved master
+                    # socket so cancel cannot remove unrelated SSH-config forwardings.
+                    control = [argv[0], "-F", "/dev/null", "-S", control_path]
+                    with _defer_cancellation():
+                        with diagnostics.operation("clipboard.forward"):
+                            # Register first: timeout or cancellation may hide a successful request.
+                            resources.callback(_cancel_forward, [*control, "-O", "cancel", "-R", forwarding, argv[-2]])
+                            subprocess.run([*control, "-O", "forward", "-R", forwarding, argv[-2]],
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                           timeout=SETUP_TIMEOUT, check=True)
+                    attachment_argv = [*argv[:-1], f"{env} {command}"]
+                else:
+                    attachment_argv = [argv[0], "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
+                                       "-o", "ExitOnForwardFailure=yes", "-R", forwarding,
+                                       *argv[1:-1], f"{env} {command}"]
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                if isinstance(exc, subprocess.TimeoutExpired):
                     reason = "timeout"
-                    raise ValueError
-                time.sleep(0.02)
-            stage = "identity"
-            key = connection_key(target)
-            stage = "remote_prepare"
-            persistent = config.load_persistent_ssh()
-            prepared = subprocess.run(
-                sessions.ssh_command("-o", "BatchMode=yes", argv[-2], sessions.remote_letee_command("paste-bridge", "prepare", key, base_json),
-                                     persistent_ssh=persistent),
-                capture_output=True, text=True, timeout=SETUP_TIMEOUT, check=False,
-            )
-            directory = prepared.stdout.removesuffix("\n")
-            if prepared.returncode or not re.fullmatch(r"/tmp/letee-paste-[0-9]+/[a-f0-9]{32}", directory):
-                reason = "prepare_failed" if prepared.returncode else "invalid_directory"
-                raise ValueError
-            remote_socket = f"{directory}/b-{secrets.token_hex(8)}.sock"
-            env = shlex.join(["env", f"PI_PASTE_DIR={directory}", f"PI_PASTE_TOKEN={token}", f"PI_PASTE_SOCKET={remote_socket}"])
-            command = sessions.remote_letee_command("paste-bridge", "attach", target.session, base_json, envelope[3])
-            forwarding = f"{remote_socket}:{local_socket}"
-            if persistent:
-                stage = "forwarding"
-                reason = "forward_failed"
-                settings = subprocess.run(
-                    sessions.ssh_command("-G", argv[-2], persistent_ssh=True),
-                    capture_output=True, text=True, timeout=SETUP_TIMEOUT, check=True,
-                )
-                control_path = next((line.removeprefix("controlpath ") for line in settings.stdout.splitlines()
-                                     if line.startswith("controlpath ")), "")
-                if not Path(control_path).is_absolute():
-                    raise ValueError
-                # -O also processes configured forwards. Use only the resolved master
-                # socket so cancel cannot remove unrelated SSH-config forwardings.
-                control = [argv[0], "-F", "/dev/null", "-S", control_path]
-                with _defer_cancellation():
-                    # Register first: timeout or cancellation may hide a successful request.
-                    resources.callback(_cancel_forward, [*control, "-O", "cancel", "-R", forwarding, argv[-2]])
-                    subprocess.run([*control, "-O", "forward", "-R", forwarding, argv[-2]],
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   timeout=SETUP_TIMEOUT, check=True)
-                attachment_argv = [*argv[:-1], f"{env} {command}"]
-            else:
-                attachment_argv = [argv[0], "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
-                                   "-o", "ExitOnForwardFailure=yes", "-R", forwarding,
-                                   *argv[1:-1], f"{env} {command}"]
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            if isinstance(exc, subprocess.TimeoutExpired):
-                reason = "timeout"
-            elif isinstance(exc, BlockingIOError):
-                reason = "identity_busy"
-            resources.close()
-            diagnostics.log("clipboard_fallback", target=target.format(), stage=stage, reason=reason)
-            attachment_argv = plain_argv
+                elif isinstance(exc, BlockingIOError):
+                    reason = "identity_busy"
+                resources.close()
+                diagnostics.log("clipboard_fallback", target=target.format(), stage=stage, reason=reason)
+                attachment_argv = plain_argv
+                setup.outcome = "fallback"
         # Caller failures and cancellation must never trigger another attachment.
         yield attachment_argv
 

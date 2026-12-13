@@ -14,7 +14,7 @@ import termios
 import time
 import tty
 
-from . import clipboard
+from . import clipboard, diagnostics
 from .names import Target, parse_target
 
 FRAME_INTERVAL = 0.1
@@ -49,6 +49,7 @@ def _write(fd: int, data: bytes) -> None:
 
 
 def run(target: Target, argv: list[str]) -> int:
+    diagnostics.log("attachment_relay_start", target=target.format())
     attributes = termios.tcgetattr(0)
     size = termios.tcgetwinsize(0)
     text, states = animation_data(target, "Switching session")
@@ -109,6 +110,7 @@ def run(target: Target, argv: list[str]) -> int:
                 if not data:
                     break
                 if waiting:
+                    diagnostics.log("attachment_first_output", target=target.format())
                     waiting = False
                     if animated:
                         _write(1, CLEAR.encode())
@@ -164,8 +166,10 @@ def run(target: Target, argv: list[str]) -> int:
 def main() -> int:
     target = parse_target(sys.argv[1])
     try:
-        with clipboard.connection(target, sys.argv[3:]) as argv:
-            return run(target, argv)
+        with diagnostics.get_diagnostics().context(target=target.format()):
+            diagnostics.log("attachment_start")
+            with clipboard.connection(target, sys.argv[3:]) as argv:
+                return run(target, argv)
     except (OSError, ValueError, subprocess.SubprocessError):
         # SSH argv contains a per-connection secret. Never print exception arguments.
         print("letee: image paste transport failed. Check the local daemon and remote letee installation.", file=sys.stderr)

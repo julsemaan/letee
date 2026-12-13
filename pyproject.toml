@@ -30,7 +30,7 @@ Repository = "https://github.com/julsemaan/letee"
 Issues = "https://github.com/julsemaan/letee/issues"
 
 [project.scripts]
-letee = "letee.__main__:run_cli"
+letee = "letee.entrypoint:run_cli"
 
 [dependency-groups]
 dev = [

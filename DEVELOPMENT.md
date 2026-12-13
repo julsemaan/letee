@@ -177,6 +177,33 @@ These are representative unit checks, not proof that every branch emits an event
 
 Discovery request IDs do not affect snapshot equality, checked by `test_snapshot_correlation_does_not_affect_equality` and `test_repeated_identical_results_do_not_change_with_new_request_ids`. Status and discovery request IDs identify different layers. `status_worker_completed` and `status_result` carry a `discovery_requests` map keyed by `local` and remote host, with `None` for pending sources. Accepted request/sample/snapshot IDs continue into `entries_built`, render events and `sidebar_entry_draw`. Draw and refresh errors inherit that trace plus entry/render IDs; refresh is a child of the draw operation. Do not infer complete parent-operation propagation across every worker.
 
+### Measuring remote switching
+
+With `ssh_image_paste = true` and debug logging enabled locally, warm the SSH
+connection, then switch between the same sessions several times. Keep initial
+switches separate from the warm samples.
+
+`clipboard.setup` records total bridge setup time. Its child operations separate
+`daemon`, `identity`, `remote_prepare`, `daemon_wait`, `control_path`, and `forward`
+costs under the `clipboard.` prefix. `daemon` measures spawning, while
+`daemon_wait` measures readiness time left after remote preparation runs in
+parallel with Node startup. `clipboard.forward_cancel` measures cleanup separately.
+Setup ends before the interactive attachment starts; fallback has outcome
+`fallback`, rather than counting as successful image-paste setup.
+
+Within each attachment's `run_id`, subtract the `monotonic_ns` of
+`attachment_start` from `attachment_first_output` for setup plus relay startup.
+Subtract `attachment_relay_start` instead to exclude bridge setup. These events
+measure first SSH output, not a fully rendered screen or the earlier sidebar
+input. Compare median and slowest warm samples. Logs contain no clipboard
+contents, tokens, or attachment commands.
+
+The installed console script routes preparation through `letee.entrypoint` and
+stdlib-only `letee.paste_paths`, without loading the full CLI. Refresh the console
+script after changing its entry point, using `uv sync` for development installs.
+Update the remote installation too to get this import reduction; older compatible
+remotes still handle the unchanged preparation command through their full CLI.
+
 ### Exception audit and limits
 
 `test_background_remote_recovery_reaches_screen_without_input_or_switching_active_local` follows an unavailable remote through recovery, accepted sampling and drawing while a local session remains active. `test_expected_exit_and_future_cancellation_are_not_failed_operations` and `test_successful_help_exit_is_not_reported_as_failure` distinguish normal exits and cancellation from failures. Remote discovery trailers use a separate 512-byte allowance, so diagnostic metadata does not reduce the existing 1 MiB payload limit.

@@ -1,5 +1,6 @@
 """Exercise the relay with real PTYs, never host tmux or SSH."""
 import errno
+import json
 import os
 import pty
 import select
@@ -24,7 +25,7 @@ class AttachmentTests(unittest.TestCase):
         self.config_dir = directory.name
         (Path(self.config_dir) / "config.toml").write_text("ssh_image_paste = false\n")
 
-    def start(self, script, *, ascii_mode=False, runner_script=None, initial_input=b""):
+    def start(self, script, *, ascii_mode=False, runner_script=None, initial_input=b"", debug_log=""):
         master, slave = pty.openpty()
         termios.tcsetwinsize(slave, (31, 97))
         original = termios.tcgetattr(slave)
@@ -36,7 +37,8 @@ class AttachmentTests(unittest.TestCase):
             [sys.executable, "-m", "letee.attachment", "ssh:dev:work", "--",
              sys.executable, "-c", script],
             stdin=slave, stdout=slave, stderr=slave,
-            env={**os.environ, "LETEE_ASCII": "1" if ascii_mode else "0", "LETEE_CONFIG_DIR": self.config_dir},
+            env={**os.environ, "LETEE_ASCII": "1" if ascii_mode else "0", "LETEE_CONFIG_DIR": self.config_dir,
+                 "LETEE_DEBUG_LOG": str(debug_log)},
         )
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
@@ -90,6 +92,26 @@ class AttachmentTests(unittest.TestCase):
         self.assertNotIn(b"Preparing", data)
         self.assertEqual(process.wait(timeout=5), 7)
         self.assertEqual(termios.tcgetattr(slave), original)
+
+    def test_first_output_timing_is_recorded_once_without_terminal_contents(self):
+        trace = Path(self.config_dir) / "trace.jsonl"
+        process, master, _, _ = self.start(
+            "import time; print('SECRET output', flush=True); time.sleep(.1); print('done', flush=True)",
+            debug_log=trace,
+        )
+        self.read_until(master, b"done")
+        self.assertEqual(process.wait(timeout=5), 0)
+        contents = trace.read_text()
+        records = [json.loads(line) for line in contents.splitlines()]
+        events = [record for record in records if record["event"].startswith("attachment_")]
+        self.assertEqual([record["event"] for record in events], [
+            "attachment_start", "attachment_relay_start", "attachment_first_output",
+        ])
+        self.assertEqual([record["monotonic_ns"] for record in events],
+                         sorted(record["monotonic_ns"] for record in events))
+        self.assertEqual(len({record["run_id"] for record in events}), 1)
+        self.assertTrue(all(record["target"] == "ssh:dev:work" for record in events))
+        self.assertNotIn("SECRET", contents)
 
     def test_clean_detach_and_installer_failure_preserve_exit_status(self):
         for status in (0, 23):
