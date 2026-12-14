@@ -103,6 +103,18 @@ class BrokerTests(unittest.TestCase):
             self.assertEqual(broker.request(*self.key, verify)['launch'], verify['launch'])
         self.wait_for('close')
 
+    def test_lease_close_drops_without_waiting_for_pending_requests(self):
+        slow = message(self.a, 'wait')
+        with broker.lease(*self.key, self.a):
+            with self.assertRaises(TimeoutError):
+                broker.request(*self.key, slow, timeout=.1)
+            self.wait_for(slow)
+        closed = time.monotonic()
+        self.wait_for({'op': 'drop', 'attachment': self.a, 'launch': self.a})
+        # The fake remote holds `wait` for 3s, so a drop queued behind it would be late.
+        self.assertLess(time.monotonic() - closed, 1.5)
+        self.wait_for('close')
+
     def test_relay_crash_releases_only_its_lease(self):
         with broker.lease(*self.key, self.a):
             # This child has no SSH command available, even if the broker dies.

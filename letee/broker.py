@@ -218,9 +218,8 @@ class _Broker:
                 finally:
                     self.leases.remove(attachment)
                     if not self.done.is_set():
-                        # No late publication after drop, even if a caller timed out.
-                        outstanding = [f for a, _, f in self.pending.values() if a == attachment]
-                        await asyncio.gather(*outstanding)
+                        # Revoke first: the remote drop stops in-flight verifies and rejects later
+                        # requests, so waiting for them would only let a dead relay move the session.
                         await self.forward({'op': 'drop', 'attachment': attachment, 'launch': attachment})
             elif attachment in self.leases and not self.done.is_set():
                 result = await self.forward(message)
