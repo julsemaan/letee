@@ -34,6 +34,22 @@ After 10 minutes idle or when the [cache limits](configuration.md#remote-session
 
 Managed local and remote sessions run on a dedicated tmux server named `letee.inner` on each host. Named outer cockpits on the same host share those inner sessions. The ordinary tmux default server is outside letee's scope. Sessions there keep running but are not discovered or changed.
 
+## Open file links in Neovim
+
+Ctrl-click an OSC 8 link such as `letee-open:///home/me/project/file%20name.py?line=12` inside an inner session. The path is absolute on that session's host, percent-encoded as UTF-8. `line` is optional and must be positive. Links cannot select a host, socket, pane, or editor. Ordinary web links and other mouse events pass through unchanged. This requires the tmux overlay, tmux 3.4 or newer, and a terminal that forwards Ctrl-click mouse events.
+
+The updated `julsemaan/nvim-profile` registers each editor automatically. Restart existing Neovims after installing it. Other profiles must register `v:servername` in the pane-local option `@letee_nvim_socket` on the exact server and pane from `$TMUX` and `$TMUX_PANE`, and clear their own registration on exit. Register the absolute `v:progpath` in `@letee_nvim_executable` too, so the tmux server does not need Neovim on PATH. Older socket-only registrations require `nvim` on the server's PATH.
+
+Letee checks only the clicked pane's window. Exactly one registered Neovim must respond. Stale registrations are ignored; zero or multiple live editors produce an error without changing focus. If the file is already visible in a Neovim tab, Letee focuses the window showing it. Otherwise, it opens the file in a new tab, reusing any hidden buffer without losing unsaved edits. Letee focuses the editor pane only after a successful RPC. Lines past EOF select the last line; links without a line leave the cursor in place when reusing a window.
+
+For manual use, supply the actual source pane and absolute inner socket:
+
+```sh
+letee open-file --socket /tmp/tmux-1000/letee.inner --pane %3 'letee-open:///home/me/project/main.py?line=12'
+```
+
+Remote attachments deploy the opener beside the overlay at `~/.config/letee/open_file.py`, including attachments to existing sessions. Remote hosts need Python 3.11 or newer and the updated Neovim registration. Deploy matching Letee versions locally and remotely, then reattach to refresh the overlay and helper. Start fresh Pi sandboxes after installing the profile's mount-aware file-link extension.
+
 ## Restore after a restart
 
 Letee saves every session on `letee.inner` with a bundled copy of [tmux-resurrect](https://github.com/tmux-plugins/tmux-resurrect). A running sidebar saves a host when its windows or panes change, and at least once a minute otherwise. When that host's `letee.inner` starts again after a reboot or crash, the next session letee opens or creates there brings back every saved session: windows, pane layout, working directories, and the programs resurrect restarts by default (`vim`, `less`, `htop` and a few others). This works for local and SSH hosts. A remote host needs letee installed, just like for attaching.

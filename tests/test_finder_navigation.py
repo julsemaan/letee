@@ -1,4 +1,5 @@
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
 import shlex
@@ -175,7 +176,11 @@ class FinderAttachmentTest(unittest.TestCase):
                     cockpit.open_agent(pane, "exact-agent", child)
             respawns = [item.args[item.args.index(";") - 1] for item in command.call_args_list if item.args[0] == "respawn-pane"]
             self.assertEqual(len(respawns), 1)
-            self.assertEqual(shlex.split(respawns[0]), [cockpit.sys.executable, "-m", "letee.attachment", pane.target.format(), "--", *shlex.split(child)])
+            actual = shlex.split(respawns[0])
+            self.assertEqual(actual[:-1], [cockpit.sys.executable, '-m', 'letee.attachment', pane.target.format(), '--argv-file'])
+            path = Path(actual[-1])
+            self.addCleanup(path.unlink, missing_ok=True)
+            self.assertEqual(json.loads(path.read_text()), shlex.split(child))
 
     def test_navigation_preserves_agent_identity_and_accepts_prepared_commands(self):
         pane = self.pane()
