@@ -15,7 +15,7 @@ import tempfile
 from urllib.request import urlopen
 
 TMUX_VERSION = "next-3.9"         # what `tmux -V` reports after "tmux "
-TMUX_BUILD = "20261204-199cbdf8"  # version part of the asset file names
+TMUX_BUILD = "20261212-264e7494"  # version part of the asset file names
 RELEASE_TAG = "preview"           # for a stable release: TMUX_BUILD = TMUX_VERSION, RELEASE_TAG = f"v{TMUX_VERSION}"
 UPSTREAM_REPOSITORY = "https://github.com/tmux/tmux-builds"
 RELEASE_URL = f"{UPSTREAM_REPOSITORY}/releases/tag/{RELEASE_TAG}"
@@ -52,14 +52,14 @@ def _binary_artifact(platform: str, sha256: str) -> Artifact:
 
 
 BINARY_ARTIFACTS = (
-    _binary_artifact("linux-x86_64", "89431ece2ae996731fcf5773f991216415be3b9bfddbd9f274c502598eb91179"),
-    _binary_artifact("linux-arm64", "a564e000f690cd60cad573e162af044e72f09d6e8d38357b39cfc058a67f7d95"),
-    _binary_artifact("macos-x86_64", "4fd278f4308ea0fb9693463b29402ce4859e7c6aa1e41fbf4c6e1de9c05a179c"),
-    _binary_artifact("macos-arm64", "dc8a2667178df536cf7e42b552b4586ab890800b6afab7ee2309161469449028"),
+    _binary_artifact("linux-x86_64", "2603773eb1cd80731a827f4f008abcccda472f0d2aafb63bb45657fe66daaf17"),
+    _binary_artifact("linux-arm64", "0ebeb0256e5296bf96ff20321957dccd5eeb1cfea1cde6c0217dc8097a12d449"),
+    _binary_artifact("macos-x86_64", "8e7520f7dc5777b0a22068a028171a5e472ccfc2c7da307b23fb1b7fc64dbd8b"),
+    _binary_artifact("macos-arm64", "9e8e502d763fb6fe1d946fddd8041540db6cb9df1b0bc3f3aa718f50a436f244"),
 )
 LICENSE_ARTIFACT = _artifact(
     "LICENSES.tar.gz",
-    "0c3c14a166a0f4ee7155315d2685fd124f7deebd3a1201ed670fa17fa230cd58",
+    "1924b63d10b975790a4b5976a6ca9c9690d38e8a6838a273709fc8962e9ff5e7",
 )
 ARTIFACTS = BINARY_ARTIFACTS + (LICENSE_ARTIFACT,)
 
