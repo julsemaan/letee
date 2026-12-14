@@ -128,7 +128,9 @@ def _local_paste_image() -> tuple[bytes, str]:
 
 
 def _request_paste_image(directory: Path) -> tuple[bytes, str]:
-    if not directory.is_absolute() or os.path.realpath(directory, strict=True) != str(directory):
+    # Only letee-paste-<uid>/<key> are letee-owned; the temp root may be an alias (macOS /tmp -> /private/tmp).
+    canonical = os.path.join(os.path.realpath(directory.parent.parent), *directory.parts[-2:])
+    if not directory.is_absolute() or os.path.realpath(directory, strict=True) != canonical:
         raise ValueError("Paste directory must be absolute and non-symlink")
     private_directory(directory)
     connection = _metadata(directory / "connection.json")

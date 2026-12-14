@@ -384,6 +384,19 @@ class PasteImageTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 clipboard._request_paste_image(self.directory)
 
+    def test_bridge_accepts_aliased_temp_root_but_rejects_symlinked_bridge_parent(self):
+        real = self.root / "real"
+        (real / "letee-paste" / "key").mkdir(mode=0o700, parents=True)
+        (self.root / "alias").symlink_to(real)
+        self.directory = self.root / "alias" / "letee-paste" / "key"
+        self.metadata = self.directory / "connection.json"
+        with self.bridge():
+            self.assertEqual(clipboard._request_paste_image(self.directory), (PNG, "png"))
+        (real / "link").symlink_to(real / "letee-paste")
+        for directory in (real / "link" / "key", Path(str(real / "letee-paste") + "/../letee-paste/key")):
+            with self.subTest(directory=directory), self.assertRaises(ValueError):
+                clipboard._request_paste_image(directory)
+
     def test_output_directory_rejects_permissive_mode_symlink_and_foreign_owner(self):
         self.output.mkdir(mode=0o755)
         with patch.object(clipboard, "PASTE_IMAGE_DIR", self.output):
