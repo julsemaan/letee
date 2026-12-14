@@ -30,7 +30,13 @@ Unit tests are safe to run next to a live letee: `tests/__init__.py` points `TMU
 
 ## Install script
 
-`install.sh` pins uv in `UV_VERSION`. To bump it, pick a release from [uv's releases](https://github.com/astral-sh/uv/releases) (0.8.5 or newer) and update the variable, plus the `setup-uv` `version` pins in `.github/workflows/`. CI's `installer` job runs shellcheck and an install, upgrade and uninstall on Linux and macOS.
+`install.sh` pins uv in `UV_VERSION`. To bump it, pick a release from [uv's releases](https://github.com/astral-sh/uv/releases) (0.8.5 or newer) and update the variable, plus the `setup-uv` `version` pins in `.github/workflows/`. CI's `installer` job runs shellcheck and install, upgrade, source replacement and uninstall checks on Linux and macOS.
+
+`sh install.sh --branch NAME` downloads the explicit remote branch archive, then runs its `tools/fetch_tmux.py` using managed Python and `uv run --no-project`. This stages and verifies bundled tmux without creating a development environment or applying the checkout's lockfile, including under `UV_LOCKED=1`. Preparation must succeed before uv replaces the installed tool. The non-editable install copies package files before the temporary source and cache are deleted.
+
+Every install uses `uv tool install --force` so same-version branch updates and switching back to PyPI replace the previous contents. Without `--branch`, `LETEE_VERSION` still pins a published release. Existing command ownership checks apply to both modes. uv's forced replacement is not transactional. A package-build or dependency-download failure during replacement can leave the commands unavailable; rerun the installer to repair the installation.
+
+Run `shellcheck install.sh`, `make test` and `make lint` after installer changes. Unit tests fake external commands. CI uses real uv with controlled branch archives to check published-to-source, same-version source updates and return-to-release behavior, including installed bundle contents and permissions after cleanup.
 
 To smoke-test locally, use a container, never the host:
 

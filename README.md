@@ -42,6 +42,14 @@ letee
 
 Run the same install command on each remote host you connect to. To upgrade, run the same commands again.
 
+To install the current contents of a remote branch:
+
+```sh
+curl -LsSf https://raw.githubusercontent.com/julsemaan/letee/main/install.sh | sh -s -- --branch tmux-preview-plus-image-paste
+```
+
+Run the normal install command without `--branch` to return to the latest release. Branch selection is not saved. `--branch` cannot be combined with `LETEE_VERSION` or `--uninstall`.
+
 To uninstall:
 
 ```sh
