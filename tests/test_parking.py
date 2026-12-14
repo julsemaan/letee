@@ -36,6 +36,7 @@ class ParkingTests(unittest.TestCase):
         self.out.side_effect = ['%4', '%4\t0\t1\told\t1', '%2\t123\t0\tlaunch\t1']
         self.assertEqual(self.exchange([self.a], '%2', Target('local', 'work')), ('%4', False))
         self.assertEqual(self.exchange([self.a], '%4', Target('ssh', 'a', 'h')), ('%2', True))
+        self.assertNotEqual(self.out.call_args_list[0].args[-1], '', 'tmux empty panes corrupt nested redraws after respawn')
         self.assertIn('swap-pane -Z -s %4 -t %2', self.out.call_args_list[1].args[-1])
         self.assertIn('kill-pane -t %4', self.out.call_args.args[-1])
         self.assertEqual([c.args for c in self.control.call_args_list],

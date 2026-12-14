@@ -178,8 +178,10 @@ def exchange(entries: list[Entry], right: str, target: Target, master: str, laun
         slot = hit.pane
     else:
         try:
+            # An empty command creates a special tmux pane that mishandles
+            # nested redraws even after respawn. Keep a normal PTY until then.
             slot = tmux.out('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', tmux.SESSION,
-                            '-n', 'letee-park', '')
+                            '-n', 'letee-park', 'exec cat')
             if not re.fullmatch(r'%\d+', slot):
                 raise SystemExit('Could not create parking window')
         except BaseException:
