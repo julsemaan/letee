@@ -179,9 +179,39 @@ Discovery request IDs do not affect snapshot equality, checked by `test_snapshot
 
 ### Measuring remote switching
 
-With `ssh_image_paste = true` and debug logging enabled locally, warm the SSH
-connection, then switch between the same sessions several times. Keep initial
-switches separate from the warm samples.
+Use opt-in local debug logging. Match `switch_requested` to the input and
+`switch_completed` by switch ID. A physical `attachment_id` survives a swap.
+The persisted `launch_id` changes on each navigation. Match `cache_promoted`
+to `attachment_verify_start`, `attachment_input_ready` and
+`attachment_paste_ready` by launch and attachment. Promotion means the tmux
+queue committed, not that the terminal painted. Check `cache_miss`,
+`cache_parked`, `cache_evicted`, `attachment_control`, verification failures,
+timeouts and `attachment_paste_failed` separately.
+
+Check `attachment_child_exit` before counting a fast sample. It records SSH's
+exit status before cleanup, even when the tmux `attachment_exited` hook cannot
+attribute a dead process. The historical status-1 exit followed first output
+by 197 ms but had no PID or attachment ID. The trace cannot establish its cause.
+
+### Benchmark procedure
+
+Use user-collected measurements or an approved isolated environment. Never
+launch the app against developer sockets. Collect at least 30 successful
+samples per scenario: first visit, warm return, eviction miss, same and
+different hosts, paste on/off and persistence off. Report failures separately
+from p50 and p95. Measure actual repaint using a visible destination marker,
+input response with a harmless echo, and first successful paste independently.
+On a hit, check that the pane and SSH PID survive and no interactive SSH,
+login shell, overlay upload or new tmux client starts.
+
+Repeat with 10, 25, 50 and 100 warm clients, quiet and busy, including 50
+across 20 hosts. Raise the limits for the test. Record memory, CPU, processes,
+FDs, PTYs, SSH channels, traffic and cleanup after eviction, idle expiry,
+detach and quit. Include discovery traffic: the active host polls every
+0.5 seconds and healthy inactive hosts every 10 seconds. Expect one control
+channel per cockpit and master in addition to the interactive channels.
+
+### One-shot attachment diagnostics
 
 `clipboard.setup` records total bridge setup time. Its child operations separate
 `daemon`, `identity`, `remote_prepare`, `daemon_wait`, `control_path`, and `forward`

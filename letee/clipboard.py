@@ -1,7 +1,8 @@
 """SSH transport for the profile's image-paste daemon."""
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import copy_context
 import base64
 import fcntl
 import hashlib
@@ -16,6 +17,7 @@ import socket
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 
 from . import config, diagnostics
@@ -23,6 +25,7 @@ from .names import Target
 from .paste_paths import KEY_RE, paste_root, private_directory, server_socket, tmux_base
 from .paste_paths import prepare as prepare
 
+DIRECTORY_RE = re.compile(r"/tmp/letee-paste-[0-9]+/[a-f0-9]{32}")
 SOCKET_RE = re.compile(r"b-[a-f0-9]{16}\.sock")
 SETUP_TIMEOUT = 5
 STOP_TIMEOUT = 1
@@ -211,13 +214,116 @@ def _defer_cancellation():
 
 
 def _cancel_forward(argv: list[str]) -> None:
-    with _defer_cancellation(), diagnostics.operation("clipboard.forward_cancel") as cleanup:
+    defer = _defer_cancellation() if threading.current_thread() is threading.main_thread() else nullcontext()
+    with defer, diagnostics.operation("clipboard.forward_cancel") as cleanup:
         try:
             subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=STOP_TIMEOUT, check=True)
         except (OSError, subprocess.SubprocessError):
             cleanup.outcome = "failed"
             diagnostics.log("clipboard_forward_cleanup_failed")
+
+
+def _daemon(daemon, local_socket, token):
+    return subprocess.Popen(
+        ['node', str(daemon), str(local_socket)], env={**os.environ, 'PI_PASTE_TOKEN': token},
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
+    )
+
+
+def _wait_daemon(child, local_socket, deadline):
+    while child.poll() is None:
+        try:
+            if stat.S_ISSOCK(local_socket.lstat().st_mode):
+                return
+        except FileNotFoundError:
+            pass
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        time.sleep(.02)
+    raise ValueError('daemon_exited')
+
+
+def _forward(resources, ssh, master, host, forwarding):
+    # Only the resolved master: -O also processes unrelated configured forwards.
+    control = [ssh, '-F', '/dev/null', '-S', master, '-O']
+    args = ['-R', forwarding, host]
+    # A timeout can hide a successful registration.
+    resources.callback(_cancel_forward, [*control, 'cancel', *args])
+    subprocess.run([*control, 'forward', *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=SETUP_TIMEOUT, check=True)
+
+
+class Activation(threading.Thread):
+    """One foreground paste grant. Only spawn and local revocation share a lock."""
+
+    def __init__(self, request, launch, host, master):
+        super().__init__(target=copy_context().run, args=(self._serve,))
+        self.request = request
+        self.launch = launch
+        self.host = host
+        self.master = master
+        self.lock = threading.Lock()
+        self.cancelled = threading.Event()
+        self.child = None
+
+    def revoke(self):
+        with self.lock:
+            self.cancelled.set()
+            if self.child is not None:
+                # Canceling a forward doesn't close established connections.
+                self.child.kill()
+                self.child.wait()
+                self.child = None
+
+    def _serve(self):
+        with ExitStack() as resources:
+            try:
+                daemon = daemon_path()
+                if not daemon.is_file():
+                    raise ValueError
+                scratch = resources.enter_context(tempfile.TemporaryDirectory(prefix='lp-', dir='/tmp'))
+                local = Path(scratch) / 's.sock'
+                token = secrets.token_hex(32)
+                with self.lock:
+                    if self.cancelled.is_set():
+                        return
+                    self.child = child = _daemon(daemon, local, token)
+                deadline = time.monotonic() + SETUP_TIMEOUT
+                socket_name = f'b-{secrets.token_hex(8)}.sock'
+                reply = self.request(self.launch, 'prepare', socket_name=socket_name)
+                directory = reply.get('directory')
+                if reply.get('ok') is not True or not isinstance(directory, str) or not DIRECTORY_RE.fullmatch(directory):
+                    raise ValueError
+                if self.cancelled.is_set():
+                    return
+                _wait_daemon(child, local, deadline)
+                remote = f'{directory}/{socket_name}'
+                _forward(resources, 'ssh', self.master, self.host, f'{remote}:{local}')
+                while not self.cancelled.is_set():
+                    if child.poll() is not None:
+                        raise ValueError
+                    reply = self.request(self.launch, 'publish', socket=remote, token=token)
+                    if self.cancelled.is_set():
+                        return
+                    if reply.get('ok') is True:
+                        diagnostics.log('attachment_paste_ready', launch_id=self.launch)
+                        while not self.cancelled.wait(1):
+                            if child.poll() is not None:
+                                raise ValueError
+                        return
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError
+                    self.cancelled.wait(.1)  # Previous owner may still be releasing.
+            except (OSError, ValueError, subprocess.SubprocessError):
+                if not self.cancelled.is_set():
+                    diagnostics.log('attachment_paste_failed', launch_id=self.launch)
+            finally:
+                self.revoke()
+                try:
+                    self.request(self.launch, 'release')
+                except (OSError, ValueError):
+                    diagnostics.log('attachment_paste_release_failed', launch_id=self.launch)
 
 
 @contextmanager
@@ -247,12 +353,7 @@ def connection(target: Target, argv: list[str]):
                     local_socket = Path(scratch) / "s.sock"
                     token = secrets.token_hex(32)
                     with _defer_cancellation():
-                        child = subprocess.Popen(
-                            ["node", str(daemon), str(local_socket)],
-                            env={**os.environ, "PI_PASTE_TOKEN": token},
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            close_fds=True,
-                        )
+                        child = _daemon(daemon, local_socket, token)
                         resources.callback(_stop, child)
                     deadline = time.monotonic() + SETUP_TIMEOUT
                 stage = "identity"
@@ -267,25 +368,13 @@ def connection(target: Target, argv: list[str]):
                         capture_output=True, text=True, timeout=SETUP_TIMEOUT, check=False,
                     )
                     directory = prepared.stdout.removesuffix("\n")
-                    if prepared.returncode or not re.fullmatch(r"/tmp/letee-paste-[0-9]+/[a-f0-9]{32}", directory):
+                    if prepared.returncode or not DIRECTORY_RE.fullmatch(directory):
                         reason = "prepare_failed" if prepared.returncode else "invalid_directory"
                         raise ValueError
                 stage = "daemon"
                 with diagnostics.operation("clipboard.daemon_wait"):
-                    while True:
-                        if child.poll() is not None:
-                            reason = "daemon_exited"
-                            raise ValueError
-                        try:
-                            ready = stat.S_ISSOCK(local_socket.lstat().st_mode)
-                        except FileNotFoundError:
-                            ready = False
-                        if ready:
-                            break
-                        if time.monotonic() >= deadline:
-                            reason = "timeout"
-                            raise ValueError
-                        time.sleep(0.02)
+                    reason = 'daemon_exited'
+                    _wait_daemon(child, local_socket, deadline)
                 remote_socket = f"{directory}/b-{secrets.token_hex(8)}.sock"
                 env = shlex.join(["env", f"PI_PASTE_DIR={directory}", f"PI_PASTE_TOKEN={token}", f"PI_PASTE_SOCKET={remote_socket}"])
                 command = sessions.remote_letee_command("paste-bridge", "attach", target.session, base_json, envelope[3])
@@ -302,23 +391,15 @@ def connection(target: Target, argv: list[str]):
                                              if line.startswith("controlpath ")), "")
                         if not Path(control_path).is_absolute():
                             raise ValueError
-                    # -O also processes configured forwards. Use only the resolved master
-                    # socket so cancel cannot remove unrelated SSH-config forwardings.
-                    control = [argv[0], "-F", "/dev/null", "-S", control_path]
-                    with _defer_cancellation():
-                        with diagnostics.operation("clipboard.forward"):
-                            # Register first: timeout or cancellation may hide a successful request.
-                            resources.callback(_cancel_forward, [*control, "-O", "cancel", "-R", forwarding, argv[-2]])
-                            subprocess.run([*control, "-O", "forward", "-R", forwarding, argv[-2]],
-                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                           timeout=SETUP_TIMEOUT, check=True)
+                    with _defer_cancellation(), diagnostics.operation('clipboard.forward'):
+                        _forward(resources, argv[0], control_path, argv[-2], forwarding)
                     attachment_argv = [*argv[:-1], f"{env} {command}"]
                 else:
                     attachment_argv = [argv[0], "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
                                        "-o", "ExitOnForwardFailure=yes", "-R", forwarding,
                                        *argv[1:-1], f"{env} {command}"]
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                if isinstance(exc, subprocess.TimeoutExpired):
+                if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
                     reason = "timeout"
                 elif isinstance(exc, BlockingIOError):
                     reason = "identity_busy"

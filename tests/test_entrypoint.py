@@ -12,6 +12,21 @@ from unittest.mock import patch
 
 
 class EntrypointTests(unittest.TestCase):
+    def test_warm_commands_dispatch_without_reinterpreting_shell_arguments(self):
+        from letee import entrypoint, __main__ as cli
+        from unittest.mock import Mock
+        remote = Mock()
+        remote.attach.return_value = 7
+        broker = Mock()
+        broker.serve.return_value = 8
+        args = ["attachment", "-session", '["tmux", "-S", "/socket"]', "exec tmux ...", "0"]
+        with patch.dict(sys.modules, {"letee.warm_remote": remote, "letee.broker": broker}):
+            for run in (entrypoint.run_cli, cli.main):
+                self.assertEqual(run(["warm-attach", *args]), 7)
+                remote.attach.assert_called_with(*args)
+                self.assertEqual(run(["warm-control"]), 8)
+                broker.serve.assert_called_with()
+
     def test_prepare_avoids_full_cli_and_configuration_imports(self):
         with tempfile.TemporaryDirectory() as directory:
             script = """

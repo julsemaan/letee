@@ -238,6 +238,53 @@ class SessionOperationsTest(unittest.TestCase):
                     "ssh -o ConnectTimeout=2 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o AddKeysToAgent=yes -o ControlMaster=no -o 'ControlPath=~/.ssh/letee-%C' -t dev 'tmux -L letee.inner -T clipboard new-session -A -s work'",
                 )
 
+    def test_warm_argv_execs_only_final_client_and_preserves_guards_and_socket(self):
+        target = Target("ssh", "work", "dev")
+        pane = PaneTarget(target, "@3", "%7", "/tmp/tmux 'socket", session_id="$4")
+        executable = "/my bundle/tmux"
+        for paste in (True, False):
+            with (self.subTest(paste=paste), patch.object(sessions, "load_ssh_image_paste", return_value=paste),
+                  patch.object(sessions, "remote_tmux", return_value=executable),
+                  patch.object(sessions, "load_session_restore", return_value=True),
+                  patch.object(sessions, "_run_inner", return_value="$4\t@3\t%7")):
+                for cold, selector in (
+                    (attach_command(target, overlay=True, require_ready=True), ["-L", INNER_SERVER_SOCKET]),
+                    (sessions.existing_pane_attach_command(pane, overlay=True), ["-S", pane.socket_path]),
+                ):
+                    argv = shlex.split(cold)
+                    with patch.object(sessions, "remote_letee_command", return_value="wrapped") as wrap:
+                        self.assertEqual(sessions.warm_argv(target, argv, "id"), [*argv[:-1], "wrapped"])
+                    name, identity, session, base, command, enabled = wrap.call_args.args
+                    self.assertEqual((name, identity, session, enabled), ("warm-attach", "id", "work", str(int(paste))))
+                    self.assertEqual(json.loads(base), [executable, *selector])
+                    self.assertIn(f'exec {shlex.join([executable, *selector])} -T clipboard', command)
+                    self.assertEqual(command.count("exec '/my bundle/tmux'"), 1)
+                    self.assertIn('PATH=\'/my bundle:\'"$PATH" exec ', command)
+                    self.assertIn("source-file", command)
+                    if selector[0] == "-L":
+                        self.assertIn("else exit 75", command)
+                        self.assertEqual("PI_PASTE_DIR=" in command, paste)
+                    else:
+                        self.assertIn("select-pane", command)
+
+    def test_warm_client_inherits_rendezvous_pid_after_probes(self):
+        target = Target("ssh", "work", "dev")
+        with tempfile.TemporaryDirectory(prefix="fake bundle '") as directory:
+            executable = Path(directory) / "fake-client"
+            executable.write_text('#!/bin/sh\ncase "$3" in show) echo 1;; -T) echo "$$";; esac\n')
+            executable.chmod(0o700)
+            with (patch.object(sessions, "remote_tmux", return_value=str(executable)),
+                  patch.object(sessions.resurrect, "remote_command", return_value="false"),
+                  patch.object(sessions, "load_session_restore", return_value=True)):
+                argv = shlex.split(attach_command(target, overlay=False, require_ready=True))
+            with patch.object(sessions, "remote_letee_command", return_value="wrapped") as wrap:
+                sessions.warm_argv(target, argv, "id")
+            command = wrap.call_args.args[4]
+            with subprocess.Popen(["/bin/sh", "-c", command], stdout=subprocess.PIPE, text=True) as proc:
+                output, _ = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(output.strip(), str(proc.pid))
+
     def test_attach_only_commands_never_create_local_or_remote_sessions(self):
         for kind, host in (("local", None), ("ssh", "dev")):
             for overlay in (False, True):
@@ -761,7 +808,7 @@ class SessionDiagnosticsTest(unittest.TestCase):
         settings = [record for record in worker_records if record["event"] == "sessions.ssh_settings"]
         self.assertEqual(len(settings), 2)
         self.assertEqual({record.get("host") for record in settings}, {"dev", "prod"})
-        self.assertTrue(all(record["control_path"] == "disabled" for record in settings))
+        self.assertTrue(all(record["control_path"] == "managed" for record in settings))
 
     def test_target_context_and_keyword_api_exclude_socket_paths(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1308,7 +1355,7 @@ class SSHGroupingTest(unittest.TestCase):
 
 
 class SSHPreparationTest(unittest.TestCase):
-    def test_prepares_host_without_multiplexing_and_keeps_prompt_streams(self):
+    def test_prepares_host_with_managed_master_and_keeps_prompt_streams(self):
         with patch("letee.sessions.subprocess.run", return_value=Mock(returncode=0)) as run:
             self.assertTrue(sessions.prepare_host("dev"))
 
@@ -1317,11 +1364,17 @@ class SSHPreparationTest(unittest.TestCase):
         self.assertIn(("-o", "BatchMode=no"), list(zip(command, command[1:])))
         self.assertIn(("-o", "ConnectTimeout=2"), list(zip(command, command[1:])))
         self.assertEqual(command.count("ConnectTimeout=2"), 1)
-        self.assertIn(("-o", "ControlMaster=no"), list(zip(command, command[1:])))
-        self.assertIn(("-o", "ControlPath=none"), list(zip(command, command[1:])))
-        self.assertNotIn("ControlMaster=auto", command)
-        self.assertNotIn("ControlPath=~/.ssh/letee-%C", command)
+        self.assertIn("ControlMaster=auto", command)
+        self.assertIn("ControlPath=~/.ssh/letee-%C", command)
+        self.assertIn("ControlPersist=10m", command)
         self.assertEqual(run.call_args.kwargs, {"check": False, "timeout": 60})
+
+    def test_startup_respects_persistence_opt_out(self):
+        with (patch.object(sessions, "load_persistent_ssh", return_value=False),
+              patch.object(sessions.subprocess, "run", return_value=Mock(returncode=0)) as run):
+            self.assertTrue(sessions.prepare_host("dev"))
+            self.assertIn("ControlPath=none", run.call_args.args[0])
+            self.assertNotIn("ControlMaster=auto", run.call_args.args[0])
 
     def test_preparation_returns_failure_for_ssh_failure(self):
         with patch("letee.sessions.subprocess.run", return_value=Mock(returncode=255)):
@@ -1354,6 +1407,7 @@ class SSHPreparationTest(unittest.TestCase):
         for call in run_mock.call_args_list:
             command = call.args[0]
             self.assertIn(("-o", "BatchMode=yes"), list(zip(command, command[1:])))
+            self.assertIn("ControlMaster=auto", command)
             self.assertEqual(call.kwargs["check"], False)
             self.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
             self.assertEqual(call.kwargs["stdout"], subprocess.DEVNULL)

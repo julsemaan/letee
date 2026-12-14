@@ -6,7 +6,7 @@
 
 The cockpit and the inner sessions use letee's bundled tmux, so remote hosts need letee installed. If a host lacks it, its sessions show `letee missing` with the install command, and they connect once letee is installed. Inside letee sessions, `tmux` resolves to the bundled binary. Platforms without a bundle use tmux from PATH.
 
-The outer server owns the layout only:
+The outer server manages the layout and keeps recently visited remote terminals in detached windows:
 
 - the left pane runs the letee sidebar and is 40 columns wide by default
 - the right pane attaches to the selected local or remote tmux session
@@ -21,6 +21,14 @@ Inner local and remote sessions keep their normal tmux prefix and bindings. They
 The compact strip shows session numbers, including numbers beyond 9, and agents as a status icon, a space, and two display columns of their name. Working agents keep their spinner even when selected. `!` marks alerts. Click entries to switch without expanding; wheel-scroll each section to reach overflow entries. Titles, metadata, management controls, and agent ordering are omitted.
 
 `C-s h` and the top `»` button, or `>>` in ASCII mode, expand and focus the right pane. `C-s s` and `C-s a` expand and focus Sessions or Agents. Management actions expand before showing controls, menus, or prompts. Focus alone does not expand the strip, and returning to the right pane does not collapse it. Session shortcuts, alert jumps, and agent cycling preserve compact mode.
+
+## Returning to a remote session
+
+Letee shows the parked screen first. It holds keystrokes until the remote confirms that the same tmux client is still in the requested session and any requested window or pane is selected. If verification fails or you switch again, letee discards that input. Image paste starts separately and may take another moment.
+
+Parked terminals stay attached, receive output and can ring the sidebar bell. They use memory and SSH channels, and their terminal size can affect other clients of the same session. The image-paste bridge stops when you leave. Detaching also stops it, and reattaching checks the client again.
+
+After 10 minutes idle or when the [cache limits](configuration.md#remote-session-cache) are reached, letee closes parked clients without killing their inner sessions. Quitting closes all of this cockpit's clients. Healthy SSH masters can outlive the cockpit and be reused on the next start.
 
 ## Inner tmux servers
 

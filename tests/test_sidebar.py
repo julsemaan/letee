@@ -1717,6 +1717,7 @@ class ActiveSessionAvailabilityTest(OperationTestCase):
                               preparation=preparation):
                 options = {
                     "hook_pane": "%2", "pane_dead": "1", "pane_pid": "123",
+                    "window_name": "cockpit", cockpit.RIGHT_PANE_OPTION: "%2",
                     "pane_dead_status": exit_status, "pane_dead_signal": signal,
                     cockpit.CURRENT_TARGET_OPTION: target.format(),
                     cockpit.STARTUP_LAUNCH_OPTION: "launch",
@@ -1920,7 +1921,7 @@ class ActiveSessionAvailabilityTest(OperationTestCase):
                     cockpit._install_right_pane_reset("%1", "%2", "C-x")
                 hook = command.call_args.args[-1]
                 condition = re.search(
-                    r"if-shell -F '([^']+)' \{ set-option -F -t %2 @letee_attachment_failure_target", hook,
+                    r"if-shell -F '([^']+)' \{ set-option -F -t 'letee:cockpit\.\{right\}' @letee_attachment_failure_target", hook,
                 )[1]
                 options["pane_dead"] = "1"
                 failure = (new, "123") if expand(condition) == "1" else None
@@ -2332,7 +2333,7 @@ class ActiveSessionAvailabilityTest(OperationTestCase):
         respawns = [item.args for item in tmux_call.call_args_list if item.args[0] == "respawn-pane"]
         self.assertEqual(len(respawns), 2)
         self.assertIn("Switching session", respawns[0][4])
-        self.assertEqual(shlex.split(respawns[1][4])[:6], [sys.executable, "-m", "letee.attachment", target.format(), "--", "ssh"])
+        self.assertEqual(shlex.split(respawns[1][respawns[1].index(";") - 1])[:6], [sys.executable, "-m", "letee.attachment", target.format(), "--", "ssh"])
         self.assertEqual(tmux_call.call_args.args, ("select-pane", "-t", "%2"))
 
     def test_absent_remote_preparation_timeout_keeps_existing_pane_until_success(self):

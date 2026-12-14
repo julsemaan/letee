@@ -12,7 +12,7 @@ from threading import Event, Thread
 import time
 import unicodedata
 
-from . import operations, runtime, sessions, tmux, tui
+from . import operations, parking, runtime, sessions, tmux, tui
 from .finder import FILTER_CATEGORIES, SCOPES, Finder, Row
 from .names import WindowTarget
 from .workspace import Identity, Workspace
@@ -445,12 +445,14 @@ def _window_target(row: Row) -> WindowTarget:
 
 def _prepare_destination(row: Row, current_workspace: Callable[[], Workspace]) -> Commit:
     """Validate an existing destination without changing either workspace's focus."""
-    if row.agent is not None:
-        command = sessions.existing_pane_attach_command(row.agent.pane_target)
-    elif row.window is not None:
-        command = sessions.window_attach_command(_window_target(row))
-    else:
-        command = sessions.existing_attach_command(row.session.target, row.session.session_id, row.session.socket_path)
+    def prepare():
+        if row.agent is not None:
+            return sessions.existing_pane_attach_command(row.agent.pane_target)
+        if row.window is not None:
+            return sessions.window_attach_command(_window_target(row))
+        return sessions.existing_attach_command(row.session.target, row.session.session_id, row.session.socket_path)
+
+    command = prepare if parking.candidate(row.session.target) else prepare()
 
     def commit(cancelled: Callable[[], bool] | None = None) -> None:
         # Refresh display metadata too, so a rename during preparation does not

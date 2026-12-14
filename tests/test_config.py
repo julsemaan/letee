@@ -302,6 +302,20 @@ class ConfigTest(unittest.TestCase):
                 ):
                     config.load_agent_panel_resize_step()
 
+    def test_remote_session_cache_limits(self):
+        for name, default in (("remote_session_cache_size", 20), ("remote_session_cache_size_per_host", 6)):
+            load = getattr(config, f"load_{name}")
+            self.write_config("hosts = []\n")
+            self.assertEqual(load(), default)
+            self.assertEqual(config.tomllib.loads(config.CONFIG_TEXT)[name], default)
+            for value in (0, 50):
+                self.write_config(f"{name} = {value}\n")
+                self.assertEqual(load(), value)
+            for value in ("true", "false", "-1", "1.5", '"2"'):
+                self.write_config(f"{name} = {value}\n")
+                with self.assertRaisesRegex(SystemExit, f"{name} must be a nonnegative integer"):
+                    load()
+
     def test_persistent_ssh_defaults_enabled_and_accepts_booleans(self):
         self.write_config("hosts = []\n")
         self.assertTrue(config.load_persistent_ssh())

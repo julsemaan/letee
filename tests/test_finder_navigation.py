@@ -173,7 +173,7 @@ class FinderAttachmentTest(unittest.TestCase):
                     cockpit.open_window(window, child)
                 else:
                     cockpit.open_agent(pane, "exact-agent", child)
-            respawns = [item.args[4] for item in command.call_args_list if item.args[0] == "respawn-pane"]
+            respawns = [item.args[item.args.index(";") - 1] for item in command.call_args_list if item.args[0] == "respawn-pane"]
             self.assertEqual(len(respawns), 1)
             self.assertEqual(shlex.split(respawns[0]), [cockpit.sys.executable, "-m", "letee.attachment", pane.target.format(), "--", *shlex.split(child)])
 
@@ -182,10 +182,10 @@ class FinderAttachmentTest(unittest.TestCase):
         window = names.WindowTarget(pane.target, "$3", "@1", pane.socket_path)
         with patch("letee.cockpit.switch") as switch:
             cockpit.open_window(window, "prepared-window")
-            switch.assert_called_once_with(pane.target, "prepared-window")
+            switch.assert_called_once_with(pane.target, "prepared-window", destination=cockpit.destination_fields(window))
         with patch("letee.cockpit.switch") as switch:
             cockpit.open_agent(pane, "exact-agent", "prepared-pane")
-            switch.assert_called_once_with(pane.target, "prepared-pane", "exact-agent")
+            switch.assert_called_once_with(pane.target, "prepared-pane", "exact-agent", destination=cockpit.destination_fields(pane))
         with patch("letee.cockpit.switch") as switch, patch("letee.sessions.window_attach_command", return_value="window") as prepare:
             cockpit.open_window(window)
             prepare.assert_not_called()

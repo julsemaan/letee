@@ -42,4 +42,4 @@ class NavigationTest(unittest.TestCase):
             cockpit.open_agent(pane, "agent-1")
 
             attach.assert_called_once_with(pane)
-            switch.assert_called_once_with(pane.target, "pane attach", "agent-1")
+            switch.assert_called_once_with(pane.target, "pane attach", "agent-1", destination=cockpit.destination_fields(pane))

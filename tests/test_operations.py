@@ -766,8 +766,7 @@ with patch.object(cockpit, 'current_target', return_value=None), \\
 
         def prepare(target, **kwargs):
             self.assertEqual(target, renamed)
-            self.assertIn(("set-option", "-t", "letee", cockpit.STARTUP_LAUNCH_OPTION,
-                           operations.launch_identity()), calls)
+            self.assertIn(f"set-option -t letee {cockpit.STARTUP_LAUNCH_OPTION} {operations.launch_identity()}", calls[0][-1])
             raise failure
 
         with patch.object(cockpit, "current_target", return_value=self.work), \

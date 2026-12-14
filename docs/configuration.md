@@ -23,6 +23,8 @@ sidebar_collapse_mode = "compact"
 status_timeout = 5
 agent_panel_resize_step = 5
 persistent_ssh = true
+remote_session_cache_size = 20
+remote_session_cache_size_per_host = 6
 ssh_image_paste = true
 tmux_config_overlay = true
 session_restore = true
@@ -55,6 +57,8 @@ The `LETEE_CONFIG_DIR` environment variable can override `~/.config/letee` when 
 | `status_timeout` | `5` | Number of seconds that sidebar feedback remains visible. It must be a positive integer. |
 | `agent_panel_resize_step` | `5` | Percentage points changed by `[` and `]`. It must be an integer from 1 through 100. |
 | `persistent_ssh` | `true` | Enables letee's OpenSSH connection reuse options. |
+| `remote_session_cache_size` | `20` | Maximum warm remote terminals per cockpit, including the foreground terminal. |
+| `remote_session_cache_size_per_host` | `6` | Maximum warm terminals sharing one SSH master, including aliases and named cockpits. |
 | `ssh_image_paste` | `true` | Tries the profile's SSH clipboard bridge for each remote attachment. Requires the hardened `ssh-paste-image` package on the laptop and bridge support in remote letee. Falls back to ordinary attachment if optional setup fails. |
 | `tmux_config_overlay` | `true` | Sources letee's tmux settings on managed local and remote tmux servers. |
 | `session_restore` | `true` | Saves `letee.inner` sessions and restores them after a restart. See [restore after a restart](https://github.com/julsemaan/letee/blob/main/docs/usage.md#restore-after-a-restart). The local cockpit's setting applies to remote hosts too. |
@@ -62,6 +66,14 @@ The `LETEE_CONFIG_DIR` environment variable can override `~/.config/letee` when 
 `agent_panel_resize_step` affects the current sidebar process only. With the default, `[` and `]` change the Agents share from `40%` to `45%` to `50%`. Rerun `letee` after changing configuration other than `hosts`.
 
 Configuration, hosts, prefix, dimensions, timeout, and SSH settings are shared by named cockpits. Tracked sessions, their order, active target, alerts, and cockpit panes are isolated per outer server. See the [usage reference](https://github.com/julsemaan/letee/blob/main/docs/usage.md) for the server and persistence model.
+
+## Remote session cache
+
+Both limits take nonnegative integers. Set either to `0` to disable parking without changing SSH connection reuse. The limits don't restrict how many sessions you can track. Letee keeps only terminals you visit and drops the least recently used parked terminal first. Parked terminals expire after 10 minutes.
+
+Each warm terminal uses an SSH session channel. Each cockpit also uses one control channel per master. OpenSSH normally allows 10 channels per connection. Lower the per-host limit if your server allows fewer, or if multiple cockpits compete with discovery and restore commands. The defaults are starting points, not measured capacity limits.
+
+Update letee on both ends to enable parking. Older remotes and `persistent_ssh = false` use a new attachment on every switch.
 
 ## Remote image paste
 
@@ -84,25 +96,11 @@ from their current tmux session automatically. Text-only or empty clipboards and
 disconnected bridges return a nonzero status without printing clipboard contents.
 Saved host-side images remain in `/tmp` until you or the system removes them.
 
-Older remote letee versions still attach normally without image paste. A missing
-local daemon, failed preparation, or setup timeout also falls back before attachment.
-The debug log records `clipboard_fallback` with the target, setup stage, and reason.
-An interactive attachment that exits or fails is never retried automatically.
-Local daemon startup overlaps remote preparation. Update the remote installation
-as well to use the lightweight preparation path.
+With a warm-capable remote, the terminal opens before the bridge is ready. Each verified visit starts a local daemon and gets a fresh token and reverse Unix-socket forward. Switching away or detaching stops the daemon. Cleanup cancels only that forward and leaves the SSH master running. If paste fails immediately after a switch, try again once the connection is ready.
 
-With `persistent_ssh = true`, the bridge and attachment reuse the managed SSH
-master. Each attachment registers its own reverse Unix-socket forward and cancels
-only that forward on exit or cancellation, leaving the master running. With
-`persistent_ssh = false`, the bridge keeps a dedicated SSH transport instead.
-Switching sessions stops the attachment's local daemon. Each client, host, tmux
-server, and session has a private directory, with a fresh token and socket on each
-attachment.
-Running Pi rereads this directory after reconnects. A different client gets a
-different directory. Only one image-paste attachment may own a remote tmux server
-at a time, even across different sessions. Concurrent owners are rejected; normal
-session and host switching releases ownership.
-Renaming a session changes its identity; restart Pi after reattaching that session.
+Only one visit can own image paste on a remote tmux server at a time. A missing daemon, forward failure or competing owner leaves the terminal usable. Running Pi reads updated credentials from a directory tied to the live session. Restart Pi if it started before the session had a paste directory or if you upgraded from the older bridge.
+
+Older remotes use the original setup before attachment, with ordinary SSH as the fallback. With `persistent_ssh = false`, the bridge uses a dedicated transport.
 
 Enabling this grants the remote sandbox clipboard-read permission. The extension
 reads only on explicit paste actions, but any process with its socket and token
@@ -234,17 +232,15 @@ hosts = ["my-remote-machine"]
 
 Changes to `hosts` apply while letee runs, whether you edit the file or use `add host` and `r` in the Add session picker. In-app edits keep the file's comments and layout. Hosts added at runtime skip the interactive SSH check that runs at startup, so their key must already be in the SSH agent or work without a passphrase. Otherwise the host shows `auth failed`; load the key with `ssh-add` or restart letee. Tracked sessions on a removed host stay tracked and show as unavailable until you add the host back.
 
-By default, letee makes OpenSSH reuse one authenticated transport per host with `ControlMaster=auto`, `ControlPersist=10m`, and `ControlPath=~/.ssh/letee-%C`. Later discovery polls, switches, creates, and kills avoid repeating TCP setup, key exchange, and authentication. Control sockets remain for 10 minutes after the last use. Before SSH preparation or discovery on a fresh cockpit startup, letee closes its managed masters for configured hosts. This also happens on non-TTY starts. Missing masters are normal; other reset failures produce a warning and startup continues.
+By default, letee makes OpenSSH reuse one authenticated transport per host with `ControlMaster=auto`, `ControlPersist=10m`, and `ControlPath=~/.ssh/letee-%C`. Later discovery polls, switches, creates, and kills avoid repeating TCP setup, key exchange, and authentication. Control sockets remain for 10 minutes after the last use.
 
-After changing forwarding or other SSH connection settings in `~/.ssh/config`, quit the cockpit and reopen letee to apply them. Reattaching to an existing cockpit does not reset connections. Quit and detach leave masters running until the next fresh start or their persistence timeout. Remote tmux sessions and the SSH agent remain running.
+Fresh starts reuse healthy managed masters, including those used by other named cockpits. Startup refreshes remote letee capabilities separately. Reopening letee does not apply changes to an existing connection's SSH settings. Wait for the master to expire or deliberately replace it when no other cockpit needs it.
 
-Masters are shared across named letee servers. Starting a fresh cockpit can disconnect SSH clients in another instance using those masters.
-
-Interactive startup blocks before opening the cockpit while it groups hosts by effective `IdentityAgent`, or by `IdentityFile` when no agent applies. It warms one host from each group sequentially, trying the next group host after a warm-up failure, then probes remaining hosts together without sharing the terminal. Failed probes retry through sequential interactive SSH checks, so enter passphrases when OpenSSH asks. Preflight disables multiplexing, so an existing control connection cannot bypass authentication. Hosts that still fail remain unavailable, and diagnostics suggest running `ssh <host>` directly. Non-TTY startup skips these SSH checks and reports why. With no configured hosts, letee prints no SSH setup output.
+Interactive startup blocks before opening the cockpit while it groups hosts by effective `IdentityAgent`, or by `IdentityFile` when no agent applies. It warms one host from each group sequentially, trying the next group host after a warm-up failure, then probes remaining hosts together without sharing the terminal. Failed probes retry through sequential interactive SSH checks, so enter passphrases when OpenSSH asks. With persistence enabled, these checks use the same managed connection as discovery and attachments. Hosts that still fail remain unavailable, and diagnostics suggest running `ssh <host>` directly. Non-TTY startup skips these SSH checks and reports why. With no configured hosts, letee prints no SSH setup output.
 
 Letee reuses a reachable inherited `SSH_AUTH_SOCK`. When none is usable, it starts or reuses the persistent fallback agent socket `~/.ssh/letee-agent.sock`. Unlocked keys survive later letee launches while that agent stays alive. Shared SSH options include `AddKeysToAgent=yes`, so successfully used file-backed keys are cached in the agent. Hardware-backed keys and keys requiring confirmation can still prompt for each use. Grouping reduces concurrent prompts but cannot override token or agent confirmation policy.
 
-New letee SSH connections use `ConnectTimeout=2`, `ServerAliveInterval=5`, and `ServerAliveCountMax=3` by default. The `[timing]` settings above control these values. Keepalive detects dead connections and keeps idle sessions active through network and NAT timeouts; it remains enabled when `persistent_ssh` is disabled. Existing persistent masters retain their previous keepalive settings until replaced. Quit and reopen the cockpit to replace letee-managed masters.
+New letee SSH connections use `ConnectTimeout=2`, `ServerAliveInterval=5`, and `ServerAliveCountMax=3` by default. The `[timing]` settings above control these values. Keepalive detects dead connections and keeps idle sessions active through network and NAT timeouts; it remains enabled when `persistent_ssh` is disabled. Existing persistent masters retain their previous keepalive settings until replaced.
 
 To omit letee's persistence options, set:
 
@@ -252,7 +248,7 @@ To omit letee's persistence options, set:
 persistent_ssh = false
 ```
 
-SSH configuration still applies, so this opt-out does not disable multiplexing configured there. It also skips letee's startup master reset.
+SSH configuration still applies, so this opt-out does not disable multiplexing configured there.
 
 Hosts take an optional `user@` prefix. The user and the host must each match the pattern below and must not start with `-`. The whole entry is at most 64 characters.
 

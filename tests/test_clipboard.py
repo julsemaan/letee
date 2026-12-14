@@ -249,6 +249,63 @@ class ClipboardTest(unittest.TestCase):
             process.terminate.assert_called_once()
             process.wait.assert_called()
 
+    def test_warm_revoke_reaps_before_late_setup_and_cancels_exact_forward(self):
+        import threading
+        daemon = self.root / 'daemon-cli.js'
+        daemon.touch()
+        for phase in ('prepare', 'forward', 'publish', 'ready'):
+            with self.subTest(phase=phase):
+                reached, proceed = threading.Event(), threading.Event()
+                child = unittest.mock.Mock()
+                child.poll.return_value = None
+                calls = []
+
+                def spawn(command, **kwargs):
+                    with socket.socket(socket.AF_UNIX) as sock:
+                        sock.bind(command[-1])
+                    return child
+
+                def pause(op):
+                    if op == phase:
+                        reached.set()
+                        proceed.wait(3)
+
+                def request(launch, op, **fields):
+                    calls.append((launch, op))
+                    pause(op)
+                    return {'ok': True, 'directory': '/tmp/letee-paste-123/' + 'c' * 32}
+
+                def run(command, **kwargs):
+                    pause(command[6])
+
+                def log(event, **kwargs):
+                    if event == 'attachment_paste_ready':
+                        pause('ready')
+
+                with (patch.object(clipboard, 'daemon_path', return_value=daemon),
+                      patch.object(clipboard.subprocess, 'Popen', side_effect=spawn),
+                      patch.object(clipboard.subprocess, 'run', side_effect=run) as ssh,
+                      patch.object(clipboard.diagnostics, 'log', side_effect=log)):
+                    bridge = clipboard.Activation(request, 'a', 'host', '/fake/master')
+                    bridge.start()
+                    try:
+                        self.assertTrue(reached.wait(3))
+                        bridge.revoke()
+                        child.kill.assert_called_once()
+                        child.wait.assert_called_once()
+                    finally:
+                        proceed.set()
+                        bridge.join(3)
+                    self.assertFalse(bridge.is_alive())
+                    self.assertEqual(calls[-1], ('a', 'release'))
+                    if phase in ('prepare', 'forward'):
+                        self.assertNotIn(('a', 'publish'), calls)
+                    if phase == 'prepare':
+                        ssh.assert_not_called()
+                    else:
+                        forward, cancel = [call.args[0] for call in ssh.call_args_list]
+                        self.assertEqual(cancel, [*forward[:6], 'cancel', *forward[7:]])
+
     def test_nonpersistent_connection_keeps_dedicated_forward(self):
         daemon = self.root / "daemon-cli.js"
         daemon.touch()

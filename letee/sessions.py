@@ -6,7 +6,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 import fcntl
-from functools import wraps
+from functools import lru_cache, wraps
 import json
 import os
 from pathlib import Path
@@ -23,7 +23,8 @@ import time
 
 from . import diagnostics, resurrect, tmux
 from .config import (
-    load_persistent_ssh, load_session_restore, load_ssh_image_paste, load_timing, load_tmux_config_overlay, remote_tmux_cache_path,
+    load_persistent_ssh, load_remote_session_cache_size, load_remote_session_cache_size_per_host,
+    load_session_restore, load_ssh_image_paste, load_timing, load_tmux_config_overlay, remote_tmux_cache_path,
 )
 from .names import INNER_SERVER_SOCKET, SESSION_ID_RE, PaneTarget, Target, WindowTarget, validate_host, validate_session_name
 
@@ -305,13 +306,11 @@ def ensure_ssh_agent() -> str | None:
 
 @_session_operation("sessions.host_check")
 def _check_host(host: str, *, batch_mode: bool) -> bool:
+    persistent = load_persistent_ssh()
     command = ssh_command(
         "-o", f"BatchMode={'yes' if batch_mode else 'no'}",
-        "-o", "ControlMaster=no",
-        "-o", "ControlPath=none",
-        validate_host(host),
-        "true",
-        persistent_ssh=False,
+        *(() if persistent else ("-o", "ControlMaster=no", "-o", "ControlPath=none")),
+        validate_host(host), "true", persistent_ssh=persistent,
     )
     timing = load_timing()
     kwargs: dict[str, object] = {
@@ -403,7 +402,7 @@ def group_hosts(hosts: Iterable[str]) -> list[list[str]]:
 
 @diagnostics.operation("sessions.reset_ssh_masters")
 def reset_ssh_masters(hosts: Iterable[str]) -> None:
-    """Close managed transports before a fresh cockpit starts using SSH."""
+    """Explicitly close managed transports, including those shared by other cockpits."""
     if not load_persistent_ssh():
         return
     for host in dict.fromkeys(validate_host(host) for host in hosts):
@@ -495,6 +494,7 @@ INSTALL_URL = "https://raw.githubusercontent.com/julsemaan/letee/main/install.sh
 INSTALL_COMMAND = f"curl -LsSf {INSTALL_URL} | sh"
 LETEE_MISSING = "letee missing"
 TMUX_PATH_MARKER = "LETEE_TMUX="
+WARM_MARKER = "LETEE_WARM=1"
 
 
 def remote_letee_command(*args: str) -> str:
@@ -511,14 +511,14 @@ _REMOTE_TMUX_PATH = "exec " + remote_letee_command("tmux-path")
 _REMOTE_TMUX_CACHE_LOCK = threading.Lock()
 
 
-def _load_remote_tmux() -> dict[str, str]:
+def _load_remote_tmux() -> dict[str, str | dict[str, str]]:
     try:
         return json.loads(remote_tmux_cache_path().read_text())
     except FileNotFoundError:
         return {}
 
 
-def _save_remote_tmux(cache: dict[str, str]) -> None:
+def _save_remote_tmux(cache: dict[str, str | dict[str, str]]) -> None:
     path = remote_tmux_cache_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -532,11 +532,39 @@ class RemoteLeteeMissing(SystemExit):
 
 def forget_remote_tmux() -> None:
     remote_tmux_cache_path().unlink(missing_ok=True)
+    _control_path.cache_clear()
 
 
 def cached_remote_tmux(host: str) -> str | None:
     """Return host's tmux executable if already known, without contacting it."""
-    return _load_remote_tmux().get(host)
+    entry = _load_remote_tmux().get(host)
+    return entry.get("path") if isinstance(entry, dict) else entry
+
+
+@lru_cache(maxsize=128)
+def _control_path(host: str) -> str:
+    settings = subprocess.run(
+        ssh_command("-G", validate_host(host), persistent_ssh=True), capture_output=True,
+        text=True, timeout=load_timing().local_command_timeout, check=True,
+    )
+    for line in settings.stdout.splitlines():
+        if line.startswith("controlpath ") and os.path.isabs(path := line.removeprefix("controlpath ")):
+            return path
+    raise ValueError("No absolute SSH control path")
+
+
+def warm_master(host: str) -> str:
+    """Group eligible aliases by OpenSSH's expanded managed socket, without connecting."""
+    entry = _load_remote_tmux().get(host)
+    if not isinstance(entry, dict) or entry.get("capability") != WARM_MARKER:
+        return ""
+    if not (load_persistent_ssh() and load_remote_session_cache_size() and load_remote_session_cache_size_per_host()):
+        return ""
+    try:
+        return _control_path(host)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        diagnostics.error(error, handling="fallback", stage="warm_master")
+        return ""
 
 
 def remote_tmux(
@@ -588,8 +616,9 @@ def remote_tmux(
             span.outcome = "missing"
             raise RemoteLeteeMissing(f"letee is not installed on {host} (or not on its login PATH). "
                                      f"Install it there with: {INSTALL_COMMAND}")
+        entry = {"path": path, "capability": WARM_MARKER} if WARM_MARKER in result.stdout.splitlines() else path
         with _REMOTE_TMUX_CACHE_LOCK:
-            _save_remote_tmux(_load_remote_tmux() | {host: path})
+            _save_remote_tmux(_load_remote_tmux() | {host: entry})
         span.outcome = "resolved"
         return path
 
@@ -687,6 +716,29 @@ def _remote_attach_command(
         # Internal metadata, decoded by clipboard.connection before SSH execution.
         command = shlex.join(("env", f"LETEE_PASTE_TMUX_BASE={base_json}", command, paste_command))
     return shlex.join(ssh_command("-t", target.host or "", command, interactive=True))
+
+
+def warm_argv(target: Target, argv: list[str], attachment: str) -> list[str]:
+    """Wrap a prepared SSH attachment, preserving the final tmux client's PID."""
+    command = argv[-1]
+    fields = shlex.split(command)
+    paste = len(fields) == 4 and fields[0] == "env" and fields[1].startswith("LETEE_PASTE_TMUX_BASE=")
+    if paste:
+        command = fields[3]
+        from .paste_paths import tmux_base
+        base = tmux_base(fields[1].split("=", 1)[1])
+    else:
+        # Only the interactive invocation has -T, even with restore and selection probes.
+        base = next((fields[i - 3:i] for i in range(3, len(fields))
+                     if fields[i] == "-T" and fields[i - 2] in ("-L", "-S")), [])
+    if len(base) != 3 or base[1] not in ("-L", "-S"):
+        raise ValueError("Missing explicit tmux server")
+    invocation = shlex.join(base) + " -T "
+    if command.count(invocation) != 1:
+        raise ValueError("Ambiguous tmux attachment")
+    command = command.replace(invocation, "exec " + invocation, 1)
+    remote = remote_letee_command("warm-attach", attachment, target.session, json.dumps(base), command, "1" if paste else "0")
+    return [*argv[:-1], remote]
 
 
 def _attach_features() -> str:

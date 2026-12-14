@@ -121,7 +121,7 @@ class CockpitStartupTest(unittest.TestCase):
         valid.start()
         self.addCleanup(valid.stop)
 
-    def test_fresh_start_resets_before_preparation_and_creation(self):
+    def test_fresh_start_reuses_masters_before_preparation_and_creation(self):
         for interactive in (True, False):
             events = []
             with (
@@ -136,14 +136,14 @@ class CockpitStartupTest(unittest.TestCase):
                 patch.object(cockpit, "_attach", return_value=0),
             ):
                 self.assertEqual(cockpit.cockpit(), 0)
-            self.assertEqual(events, [("reset", ["dev"]), ("prepare", ["dev"]), ("create",)])
+            self.assertEqual(events, [("prepare", ["dev"]), ("create",)])
 
-    def test_reset_cancellation_does_not_prepare_or_create_cockpit(self):
+    def test_capability_refresh_cancellation_does_not_prepare_or_create_cockpit(self):
         with (
             patch.object(cockpit, "ensure_config"),
             patch.object(cockpit.shutil, "get_terminal_size", return_value=os.terminal_size((100, 24))),
             patch.object(cockpit, "load_hosts", return_value=["dev"]),
-            patch.object(cockpit.sessions, "reset_ssh_masters", side_effect=KeyboardInterrupt),
+            patch.object(cockpit.sessions, "forget_remote_tmux", side_effect=KeyboardInterrupt),
             patch.object(cockpit, "_prepare_remote_hosts") as prepare,
             patch.object(cockpit, "ensure_cockpit") as create,
             patch.object(cockpit, "_attach") as attach,
@@ -687,10 +687,12 @@ class CockpitLayoutTest(unittest.TestCase):
         with patch.object(cockpit.tmux, "tmux", side_effect=lambda *args, **kwargs: calls.append(args)):
             cockpit._install_layout_hooks("%1", 52)
 
+        self.assertEqual([call[3] for call in calls[:2]], ["client-detached", "client-attached"])
+        self.assertTrue(all("@letee_relay" in call[-1] for call in calls[:2]))
+        self.assertIn("#{==:#{session_attached},0}", calls[0][-1])
         self.assertEqual(
-            calls,
+            calls[2:],
             [
-                ("set-hook", "-u", "-t", "letee", "client-attached"),
                 ("set-hook", "-u", "-t", "letee", "client-resized"),
                 ("set-hook", "-w", "-t", cockpit.TARGET, "window-resized", "resize-pane -t %1 -x 52"),
             ],
@@ -820,8 +822,8 @@ class CockpitLayoutTest(unittest.TestCase):
                 ("bind-key", "Right", "run-shell", f"{cockpit.FOCUS_SIDEBAR} next_agent"),
                 ("bind-key", "Up", "run-shell", f"{cockpit.FOCUS_SIDEBAR} previous_session"),
                 ("bind-key", "Down", "run-shell", f"{cockpit.FOCUS_SIDEBAR} next_session"),
-                ("bind-key", "w", "select-pane", "-t", "%2"),
-                ("bind-key", "?", "respawn-pane", "-k", "-t", "%2", cockpit.help_command("C-x")),
+                ("bind-key", "w", "select-pane", "-t", "letee:cockpit.{right}"),
+                ("bind-key", "?", "respawn-pane", "-k", "-t", "letee:cockpit.{right}", cockpit.help_command("C-x")),
                 *[
                     ("bind-key", str(slot), "run-shell", f"{cockpit.shlex.quote(cockpit.sys.executable)} -m letee switch-session {slot}")
                     for slot in range(1, 10)
@@ -1017,7 +1019,7 @@ class CockpitLayoutTest(unittest.TestCase):
             cockpit._install_right_pane_reset("%1", "%2", "C-x")
         hook = call.call_args.args[-1]
         self.assertNotIn("run-shell", hook)
-        self.assertIn("#{&&:#{==:#{hook_pane},%2},#{pane_dead}}", hook)
+        self.assertIn("#{==:#{@letee_right_pane},#{hook_pane}}", hook)
         self.assertIn("#{==:#{@letee_attachment_launch_generation},#{pane_pid}}", hook)
         self.assertIn("#{==:#{@letee_attachment_target},#{@letee_current_target}}", hook)
         self.assertIn("#{!=:#{@letee_expected_right_pane_death_generation},#{pane_pid}}", hook)
@@ -1029,9 +1031,9 @@ class CockpitLayoutTest(unittest.TestCase):
         )
         self.assertIn(
             f"if-shell -F '#{{&&:{unsuccessful},{identity}}}' {{ "
-            "set-option -F -t %2 @letee_attachment_failure_target", hook,
+            "set-option -F -t 'letee:cockpit.{right}' @letee_attachment_failure_target", hook,
         )
-        self.assertIn("set-option -F -t %2 @letee_attachment_failure_generation '#{pane_pid}'", hook)
+        self.assertIn("set-option -F -t 'letee:cockpit.{right}' @letee_attachment_failure_generation '#{pane_pid}'", hook)
         self.assertLess(hook.index("@letee_attachment_failure_generation"), hook.index("Active session is unavailable"))
         self.assertIn("respawn-pane", hook)
 
@@ -1091,7 +1093,7 @@ class CockpitLayoutTest(unittest.TestCase):
         target_match = "#{==:#{@letee_expected_right_pane_death_target},#{@letee_current_target}}"
         generation_match = "#{==:#{@letee_expected_right_pane_death_generation},#{pane_pid}}"
         fallback = cockpit._right_pane_death_action(
-            "%1", "%2", "", succeeded=False, record_failure=False,
+            "%1", "'letee:cockpit.{right}'", "", succeeded=False, record_failure=False,
         )
         stale_ack = f"if-shell -F '{generation_match}' {{ {cockpit._clear_expected_right_pane_death()} }} "
         self.assertIn(target_match, command)
@@ -1438,8 +1440,7 @@ class CockpitLayoutTest(unittest.TestCase):
             patch.object(cockpit, "load_sidebar_width", return_value=52),
             patch.object(cockpit, "_valid", return_value=False),
             patch.object(cockpit, "_option", side_effect=lambda name: "1" if name == "@letee_cockpit" else "%2"),
-            patch.object(cockpit.tmux, "has_pane", return_value=True),
-            patch.object(cockpit.tmux, "out", return_value="%1"),
+            patch.object(cockpit.tmux, "out", side_effect=["%2", "%1"]),
             patch.object(cockpit.tmux, "tmux"),
             patch.object(cockpit, "_fix_layout"),
             patch.object(cockpit, "_set_markers"),
@@ -1470,22 +1471,12 @@ class CockpitLayoutTest(unittest.TestCase):
         ):
             cockpit.switch(target, "attach work")
 
+        self.assertEqual(calls[0][:3], ("if-shell", "-F", "1"))
+        self.assertIn("local:work\t15.0", calls[0][-1])
+        self.assertIn("set-option -t letee @letee_current_target local:work", calls[0][-1])
         self.assertEqual(
-            calls,
+            calls[1:],
             [
-                ("set-option", "-t", "letee", cockpit.STARTUP_OPTION, "local:work\t15.0"),
-                ("set-option", "-u", "-t", "letee", cockpit.RENAMED_TARGET_OPTION),
-                (
-                    "if-shell",
-                    "-F",
-                    "1",
-                    "set-option -p -t %2 @letee_attachment_launch_generation '' ; "
-                    "set-option -u -t letee @letee_attachment_failure_target ; "
-                    "set-option -u -t letee @letee_attachment_failure_generation ; "
-                    "set-option -t letee @letee_current_target local:work",
-                ),
-                ("set-option", "-u", "-t", "letee", "@letee_current_agent"),
-                ("set-option", "-u", "-t", "letee", "@letee_bell_target"),
                 ("respawn-pane", "-k", "-t", "%2", "attach work", ";",
                  "display-message", "-p", cockpit._RESPAWN_SUCCEEDED, ";",
                  "set-option", "-p", "-t", "%2", cockpit.ATTACHMENT_TARGET_OPTION, "local:work", ";",
@@ -1515,7 +1506,7 @@ class CockpitLayoutTest(unittest.TestCase):
                 respawns = [item.args for item in command.call_args_list if item.args[0] == "respawn-pane"]
                 self.assertEqual(len(respawns), 1)
                 expected = ([cockpit.sys.executable, "-m", "letee.attachment", target.format(), "--"] if remote else []) + shlex.split(child)
-                self.assertEqual(shlex.split(respawns[0][4]), expected)
+                self.assertEqual(shlex.split(respawns[0][respawns[0].index(';') - 1]), expected)
 
     def test_agent_switch_persists_exact_agent_and_getter_recovers_it(self):
         calls = []
@@ -1526,7 +1517,7 @@ class CockpitLayoutTest(unittest.TestCase):
         ):
             cockpit.switch(target, "attach work", "agent-1")
 
-        self.assertIn(("set-option", "-t", "letee", "@letee_current_agent", "agent-1"), calls)
+        self.assertIn("set-option -t letee @letee_current_agent agent-1", calls[0][-1])
         with patch.object(cockpit, "_option", side_effect=["agent-1", ""]):
             self.assertEqual(cockpit.current_agent(), "agent-1")
             self.assertIsNone(cockpit.current_agent())
@@ -1541,7 +1532,8 @@ class CockpitLayoutTest(unittest.TestCase):
                 patch.object(cockpit.tmux, "tmux") as command,
             ):
                 cockpit.switch(target, (lambda: child) if deferred else child)
-            respawns = [item.args[4] for item in command.call_args_list if item.args[0] == "respawn-pane"]
+            respawns = [item.args[item.args.index(";") - 1] if ";" in item.args else item.args[4]
+                        for item in command.call_args_list if item.args[0] == "respawn-pane"]
             self.assertEqual(shlex.split(respawns[-1]), [cockpit.sys.executable, "-m", "letee.attachment", target.format(), "--", *shlex.split(child)])
             self.assertEqual(len(respawns), 2 if deferred else 1)
         with (
@@ -1601,7 +1593,9 @@ class CockpitLayoutTest(unittest.TestCase):
 
             def tmux_call(*args, **kwargs):
                 nonlocal marker
-                if args[:4] == ("set-option", "-t", "letee", cockpit.STARTUP_OPTION):
+                if args[0] == "if-shell":
+                    marker = shlex.split(args[-1])[4]
+                elif args[:4] == ("set-option", "-t", "letee", cockpit.STARTUP_OPTION):
                     marker = args[4]
                 elif args[0] == "respawn-pane" and args[4] == "attach work":
                     self.assertEqual(marker, "ssh:dev:work\t26.0")
@@ -2028,7 +2022,7 @@ class CockpitLayoutTest(unittest.TestCase):
                 "-p",
                 "-t",
                 cockpit.TARGET,
-                "#{pane_id}\t#{@letee_sidebar_pane}\t#{@letee_current_target}\t#{@letee_bell_target}\t#{@letee_current_agent}\t#{@letee_attachment_failure_target}\t#{@letee_attachment_failure_generation}\t.",
+                "#{pane_id}\t#{@letee_sidebar_pane}\t#{@letee_current_target}\t#{@letee_bell_target}#{W:#{?#{m:*:#{@letee_attachment_id}:*,#{@letee_park_bells}},#,#{@letee_attachment_target},}}\t#{@letee_current_agent}\t#{@letee_attachment_failure_target}\t#{@letee_attachment_failure_generation}\t.",
             ),
         )
 
@@ -2079,15 +2073,17 @@ class CockpitLayoutTest(unittest.TestCase):
             [
                 ("set-window-option", "-t", "letee:cockpit", "monitor-bell", "on"),
                 ("set-option", "-t", "letee", "bell-action", "any"),
-                (
-                    "set-hook",
-                    "-t",
-                    "letee",
-                    "alert-bell",
-                    "set-option -F -t letee @letee_bell_target '#{@letee_current_target}'",
-                ),
+                ("set-hook", "-t", "letee", "alert-bell", calls[-1][-1]),
             ],
         )
+        self.assertIn("#{hook_window}", calls[-1][-1])
+        self.assertIn("@letee_attachment_id", calls[-1][-1])
+        self.assertIn("@letee_park_bells", calls[-1][-1])
+
+    def test_concurrent_parked_bells_are_independent_of_foreground(self):
+        status = cockpit._parse_status_snapshot("%1\t%1\tlocal:work\t,ssh:h:a,ssh:h:b\t\t\t\t.")
+        self.assertIsNone(status.bell_target)
+        self.assertEqual(status.parked_bells, {Target("ssh", "a", "h"), Target("ssh", "b", "h")})
 
 
 class CockpitDiagnosticsTest(unittest.TestCase):
@@ -2414,8 +2410,8 @@ class CockpitDiagnosticsTest(unittest.TestCase):
             cockpit.switch(Target("local", "work"), "attach work")
         identity.uuid4.assert_not_called()
         query.assert_not_called()
-        self.assertEqual(len(command.call_args_list), 7)
-        marker = command.call_args_list[2].args[-1]
+        self.assertEqual(len(command.call_args_list), 3)
+        marker = command.call_args_list[0].args[-1]
         self.assertIn("@letee_attachment_launch_generation ''", marker)
         self.assertIn("set-option -u -t letee @letee_attachment_failure_generation", marker)
         respawns = [c.args for c in command.call_args_list if c.args[0] == "respawn-pane"]

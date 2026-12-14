@@ -11,6 +11,11 @@ from letee.diagnostics import Diagnostics
 
 
 class DiagnosticsTest(unittest.TestCase):
+    def test_relay_uses_the_enclosing_named_cockpit(self):
+        from letee import diagnostics
+        with patch.dict(os.environ, LETEE_ATTACHMENT_ID="a" * 32, LETEE_COCKPIT="work"):
+            self.assertEqual(diagnostics._server_name(), "work")
+
     def test_logging_is_inert_without_environment_path(self):
         with tempfile.TemporaryDirectory() as tempdir, patch.dict(os.environ, {}, clear=True):
             diagnostics = Diagnostics()

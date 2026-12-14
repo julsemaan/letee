@@ -12,6 +12,7 @@ import sys
 from . import __version__, agents, config, cockpit, diagnostics, operations, resurrect, sessions, tmux
 from .config import ensure_config
 from .discovery import discover
+from .entrypoint import run_warm
 from .names import (
     DEFAULT_SERVER,
     Target,
@@ -234,6 +235,8 @@ def _tmux_arguments(argv: list[str]) -> list[str] | None:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if (status := run_warm(argv)) is not None:
+        return status
     if (tmux_args := _tmux_arguments(argv)) is not None:
         executable = tmux.tmux_executable()
         diagnostics.flush()
@@ -262,6 +265,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "tmux-path":
         executable = tmux.tmux_executable()
+        print(sessions.WARM_MARKER)
         print(f"{sessions.TMUX_PATH_MARKER}{shutil.which(executable) or executable}")
         return 0
     if args.command == "resurrect":
