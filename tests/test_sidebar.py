@@ -2333,7 +2333,11 @@ class ActiveSessionAvailabilityTest(OperationTestCase):
         respawns = [item.args for item in tmux_call.call_args_list if item.args[0] == "respawn-pane"]
         self.assertEqual(len(respawns), 2)
         self.assertIn("Switching session", respawns[0][4])
-        self.assertEqual(shlex.split(respawns[1][respawns[1].index(";") - 1])[:6], [sys.executable, "-m", "letee.attachment", target.format(), "--", "ssh"])
+        actual = shlex.split(respawns[1][respawns[1].index(';') - 1])
+        self.assertEqual(actual[:-1], [sys.executable, '-m', 'letee.attachment', target.format(), '--argv-file'])
+        path = Path(actual[-1])
+        self.addCleanup(path.unlink, missing_ok=True)
+        self.assertEqual(json.loads(path.read_text())[0], 'ssh')
         self.assertEqual(tmux_call.call_args.args, ("select-pane", "-t", "%2"))
 
     def test_absent_remote_preparation_timeout_keeps_existing_pane_until_success(self):
