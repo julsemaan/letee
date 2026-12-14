@@ -199,7 +199,7 @@ class InstallTests(unittest.TestCase):
     def test_branch_prepares_extracted_source_before_noneditable_install(self):
         result = self.run_installer("--branch", "feature/image paste", LETEE_VERSION="", UV_LOCKED="1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        downloads = [event for event in self.events("curl") if "github.com" in event["url"]]
+        downloads = [event for event in self.events("curl") if event["url"].startswith("https://github.com/")]
         self.assertEqual(len(downloads), 1)
         download = downloads[0]
         self.assertEqual(download["url"], "https://github.com/julsemaan/letee/archive/refs/heads/feature%2Fimage%20paste.tar.gz")
