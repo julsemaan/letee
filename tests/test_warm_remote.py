@@ -82,6 +82,25 @@ class WarmRemoteTest(unittest.TestCase):
         self.assertFalse(any(call[0] == 'select-window' for call in self.calls))
         self.assertFalse(self.verify())
 
+    def test_superseded_verify_keeps_unread_rendezvous_record(self):
+        (self.root / 'rendezvous' / self.message['attachment']).unlink()
+        sleep, results = remote.time.sleep, {}
+        def run(launch):
+            results[launch] = self.verify(launch=launch)
+        newer = threading.Thread(target=run, args=('c' * 32,))
+        def supersede_before_next_poll(seconds):
+            # The record lands and a newer verify replaces the visit before the first one polls again.
+            if not newer.is_alive() and not results:
+                self.attach()
+                newer.start()
+                while remote._terminals[self.message['attachment']].visit.launch != 'c' * 32:
+                    sleep(.001)
+            sleep(seconds)
+        with patch.object(remote.time, 'sleep', side_effect=supersede_before_next_poll):
+            run('b' * 32)
+            newer.join(5)
+        self.assertEqual(results, {'b' * 32: False, 'c' * 32: True})
+
     def test_foreground_lease_recreates_directory_and_cleans_exact_publication(self):
         self.assertTrue(self.verify())
         directory = Path(self.call('prepare')['directory'])

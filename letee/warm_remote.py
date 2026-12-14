@@ -204,27 +204,24 @@ def _verify(msg: dict, term: _Terminal, visit: _Visit) -> bool:
     path = _root() / msg['attachment']
     deadline = time.monotonic() + 4
     with term.verifying:
-        try:
-            while term.visit is visit and time.monotonic() < deadline:
-                try:
-                    if term.client is None:
-                        term.client = _Client(**json.loads(path.read_bytes()))
-                        path.unlink(missing_ok=True)
-                    client = term.client
-                    if msg['session'] != client.session:
-                        return False
-                    active = client.current()
-                    if active:
-                        return term.visit is visit and client.select(msg, active, term, visit)
-                    if client.identity:
-                        return False
-                except (FileNotFoundError, subprocess.CalledProcessError):
-                    if term.client and term.client.identity:
-                        return False
-                time.sleep(.025)
-            return False
-        finally:
-            path.unlink(missing_ok=True)
+        while term.visit is visit and time.monotonic() < deadline:
+            try:
+                if term.client is None:
+                    term.client = _Client(**json.loads(path.read_bytes()))
+                    path.unlink(missing_ok=True)
+                client = term.client
+                if msg['session'] != client.session:
+                    return False
+                active = client.current()
+                if active:
+                    return term.visit is visit and client.select(msg, active, term, visit)
+                if client.identity:
+                    return False
+            except (FileNotFoundError, subprocess.CalledProcessError):
+                if term.client and term.client.identity:
+                    return False
+            time.sleep(.025)
+        return False
 
 
 def _owner(client: _Client) -> int:
