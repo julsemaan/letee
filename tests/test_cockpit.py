@@ -1434,6 +1434,21 @@ class CockpitLayoutTest(unittest.TestCase):
         split = tmux_out.call_args_list[1].args
         self.assertEqual(split[split.index("-l") + 1], "52")
 
+    def test_build_in_existing_session_allocates_unused_window_index(self):
+        with (
+            patch.object(cockpit, "ensure_config", return_value=(None, "wrapper")),
+            patch.object(cockpit, "_window_exists", return_value=False),
+            patch.object(cockpit.parking, "invalidate"),
+            patch.object(cockpit.tmux, "tmux") as tmux_call,
+            patch.object(cockpit.tmux, "out", side_effect=["%2", "%1"]),
+            patch.object(cockpit, "_configure_cockpit"),
+        ):
+            tmux_call.return_value.returncode = 0
+            cockpit._build("C-x", 52)
+
+        new_window = next(c.args for c in tmux_call.call_args_list if c.args[0] == "new-window")
+        self.assertEqual(new_window[new_window.index("-t") + 1], "letee:")
+
     def test_missing_sidebar_recreation_reapplies_mouse(self):
         with (
             patch.object(cockpit, "load_prefix", return_value="C-x"),

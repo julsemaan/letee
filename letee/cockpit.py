@@ -680,7 +680,7 @@ def _build(prefix: str, sidebar_width: int) -> None:
     else:
         if not exists:
             parking.invalidate()
-        tmux.tmux("new-window", "-d", "-t", tmux.SESSION, "-n", tmux.WINDOW, help_cmd)
+        tmux.tmux("new-window", "-d", "-t", tmux.SESSION + ":", "-n", tmux.WINDOW, help_cmd)
     tmux.tmux("select-window", "-t", TARGET)
     right = tmux.out("display-message", "-p", "-t", TARGET, "#{pane_id}")
     left = tmux.out("split-window", "-h", "-b", "-l", str(sidebar_width), "-P", "-F", "#{pane_id}", "-t", right, _sidebar_command())
