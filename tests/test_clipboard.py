@@ -96,14 +96,18 @@ class ClipboardTest(unittest.TestCase):
         outer_child = unittest.mock.Mock()
         inner_child = unittest.mock.Mock()
         inner_child.wait.return_value = 0
+        plain_child = unittest.mock.Mock()
+        plain_child.wait.return_value = 0
         def attached(*args, **kwargs):
             outer_child.wait.side_effect = None
             outer_child.wait.return_value = 0
             original = (directories[0] / "connection.json").read_text()
             for index, session in ((1, "same"), (2, "renamed")):
                 with patch.dict(os.environ, environment(index)):
-                    with self.assertRaisesRegex(ValueError, "already attached"):
-                        clipboard.attach(session, self.base, "original")
+                    self.assertEqual(clipboard.attach(session, self.base, "original"), 0)
+                env = clipboard.subprocess.Popen.call_args.kwargs["env"]
+                for key in ("PI_PASTE_DIR", "PI_PASTE_TOKEN", "PI_PASTE_SOCKET"):
+                    self.assertNotIn(key, env)
                 self.assertFalse(sockets[index].exists())
                 self.assertFalse((directories[index] / "connection.json").exists())
                 self.assertEqual((directories[0] / "connection.json").read_text(), original)
@@ -114,7 +118,7 @@ class ClipboardTest(unittest.TestCase):
         with (patch.dict(os.environ, environment(0)),
               patch.object(clipboard, "validate_remote_directory", side_effect=lambda value: Path(value)),
               patch.object(clipboard.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)),
-              patch.object(clipboard.subprocess, "Popen", side_effect=[outer_child, inner_child])):
+              patch.object(clipboard.subprocess, "Popen", side_effect=[outer_child, plain_child, plain_child, inner_child])):
             self.assertEqual(clipboard.attach("same", self.base, "original"), 0)
         self.assertFalse(sockets[0].exists())
 
@@ -642,16 +646,21 @@ class ClipboardTest(unittest.TestCase):
         self.assertFalse(sock.exists())
         self.assertFalse((directory / "connection.json").exists())
 
-    def test_attach_uses_explicit_tmux_and_rejects_lock_conflict(self):
+    def test_attach_uses_explicit_tmux_and_runs_plain_on_lock_conflict(self):
         directory = self.root / ("a" * 32)
         clipboard.private_directory(directory)
         sock = directory / "b-1234567890abcdef.sock"
         env = {"PI_PASTE_DIR": str(directory), "PI_PASTE_SOCKET": str(sock), "PI_PASTE_TOKEN": "b" * 64}
         base = ["/explicit/tmux", "-S", "/scratch/sock"]
         def run(argv, **kwargs):
-            self.assertEqual(json.loads((directory / "connection.json").read_text())["socketPath"], str(sock))
-            with self.assertRaisesRegex(ValueError, "already attached"):
-                clipboard.attach("s", json.dumps(base), "original")
+            original = (directory / "connection.json").read_text()
+            self.assertEqual(json.loads(original)["socketPath"], str(sock))
+            calls = execute.call_count
+            self.assertEqual(clipboard.attach("s", json.dumps(base), "original"), 0)
+            self.assertEqual(execute.call_count, calls)
+            for key in ("PI_PASTE_DIR", "PI_PASTE_TOKEN", "PI_PASTE_SOCKET"):
+                self.assertNotIn(key, child.call_args.kwargs["env"])
+            self.assertEqual((directory / "connection.json").read_text(), original)
             return subprocess.CompletedProcess(argv, 0)
         with (patch.dict(os.environ, env), patch.object(clipboard, "validate_remote_directory", return_value=directory),
               patch.object(clipboard.subprocess, "run", side_effect=run) as execute,

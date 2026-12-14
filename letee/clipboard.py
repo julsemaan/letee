@@ -502,30 +502,34 @@ def attach(session: str, tmux_base_json: str, command: str) -> int:
             info = os.fstat(lock.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
                 raise ValueError("Image paste owner lock must be an owned private 0600 file")
+            # A competing owner keeps paste; this attachment still runs, without it.
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                owned = True
             except BlockingIOError:
-                raise ValueError("Image paste is already attached for this tmux server") from None
+                owned = False
             child = None
             temporary = None
             try:
-                try:
-                    _metadata(directory / "connection.json")
-                except FileNotFoundError:
-                    pass
-                fd, temporary = tempfile.mkstemp(prefix=".connection-", dir=directory)
-                with os.fdopen(fd, "w") as output:
-                    json.dump({"socketPath": str(socket), "token": token}, output)
-                os.replace(temporary, directory / "connection.json")
-                timeout = config.load_timing().local_command_timeout
-                exists = subprocess.run([*base, "has-session", "-t", "=" + session], stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
-                if exists.returncode == 0:
-                    result = subprocess.run([*base, "set-environment", "-t", "=" + session, "PI_PASTE_DIR", str(directory)],
-                                            stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
-                    if result.returncode:
-                        raise ValueError("Could not set remote image paste session environment")
-                child_env = {key: value for key, value in os.environ.items() if key not in ("PI_PASTE_TOKEN", "PI_PASTE_SOCKET")}
+                if owned:
+                    try:
+                        _metadata(directory / "connection.json")
+                    except FileNotFoundError:
+                        pass
+                    fd, temporary = tempfile.mkstemp(prefix=".connection-", dir=directory)
+                    with os.fdopen(fd, "w") as output:
+                        json.dump({"socketPath": str(socket), "token": token}, output)
+                    os.replace(temporary, directory / "connection.json")
+                    timeout = config.load_timing().local_command_timeout
+                    exists = subprocess.run([*base, "has-session", "-t", "=" + session], stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+                    if exists.returncode == 0:
+                        result = subprocess.run([*base, "set-environment", "-t", "=" + session, "PI_PASTE_DIR", str(directory)],
+                                                stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+                        if result.returncode:
+                            raise ValueError("Could not set remote image paste session environment")
+                stripped = ("PI_PASTE_TOKEN", "PI_PASTE_SOCKET") if owned else ("PI_PASTE_DIR", "PI_PASTE_TOKEN", "PI_PASTE_SOCKET")
+                child_env = {key: value for key, value in os.environ.items() if key not in stripped}
                 with _defer_cancellation():
                     child = subprocess.Popen([os.environ.get("SHELL") or "/bin/sh", "-c", command], env=child_env, close_fds=True)
                 return child.wait()
@@ -534,7 +538,8 @@ def attach(session: str, tmux_base_json: str, command: str) -> int:
                     _stop(child)
                 if temporary is not None:
                     Path(temporary).unlink(missing_ok=True)
-                cleanup(directory, socket, token)
+                if owned:
+                    cleanup(directory, socket, token)
     finally:
         # A rejected owner never touches another connection's metadata.
         socket.unlink(missing_ok=True)
