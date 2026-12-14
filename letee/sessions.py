@@ -22,6 +22,7 @@ import threading
 import time
 
 from . import diagnostics, resurrect, tmux
+from .errors import TransientError
 from .config import (
     load_persistent_ssh, load_remote_session_cache_size, load_remote_session_cache_size_per_host,
     load_session_restore, load_ssh_image_paste, load_timing, load_tmux_config_overlay, remote_tmux_cache_path,
@@ -921,12 +922,14 @@ def _run(
         except subprocess.TimeoutExpired as error:
             _remote_metadata(operation, target, error)
             diagnostics.error(error, handling="raise", stage="command", operation=operation, target_kind=target.kind)
-            raise SystemExit(f"{operation} {target.format()} timed out") from error
+            raise TransientError(f"{operation} {target.format()} timed out") from error
         except subprocess.CalledProcessError as error:
             _remote_metadata(operation, target, error)
             diagnostics.error(error, handling="raise", stage="command", operation=operation, target_kind=target.kind)
             reason = (error.stderr or "").strip() or f"exit status {error.returncode}"
-            raise SystemExit(f"{operation} {target.format()} failed: {reason}") from error
+            # ssh exits 255 when the connection itself fails.
+            failure = TransientError if target.kind == "ssh" and error.returncode == 255 else SystemExit
+            raise failure(f"{operation} {target.format()} failed: {reason}") from error
         except OSError as error:
             diagnostics.error(error, handling="raise", stage="command", operation=operation, target_kind=target.kind)
             reason = error.strerror or str(error)

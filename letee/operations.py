@@ -9,7 +9,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
-from . import cockpit, config, diagnostics, parking, sessions
+from . import cockpit, config, diagnostics, errors, parking, sessions
 from .names import PaneTarget, Target, validate_session_name
 
 
@@ -399,7 +399,7 @@ def navigate(
 ) -> None:
     with config.sessions_lock(blocking=blocking) as acquired:
         if not acquired:
-            raise SystemExit("Session operations are busy; try again")
+            raise errors.TransientError("Session operations are busy")
         destination = None
         session = target.target if isinstance(target, PaneTarget) else target
         if session_id:
@@ -430,9 +430,11 @@ def navigate(
         if cancelled is not None and cancelled():
             return
         if not needs_remote_recovery(effect):
-            _perform_unlocked(effect, favorites, state, raise_errors=True)
+            with errors.committing():
+                _perform_unlocked(effect, favorites, state, raise_errors=True)
             return
-    _report(perform(effect, raise_errors=True))
+    with errors.committing():
+        _report(perform(effect, raise_errors=True))
 
 
 def create_and_switch(target: Target) -> None:

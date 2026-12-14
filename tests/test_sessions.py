@@ -19,6 +19,7 @@ from letee import tui
 from tests import disable_session_restore, use_bare_inner_tmux
 import letee.sessions as sessions
 from letee.config import Timing
+from letee.errors import TransientError
 from letee.names import INNER_SERVER_SOCKET, PaneTarget, Target, WindowTarget
 from letee.sessions import attach_command, create, kill, kill_agent, pane_attach_command, rename, ssh_command
 
@@ -544,6 +545,21 @@ class SessionOperationsTest(unittest.TestCase):
         ):
             with self.assertRaisesRegex(SystemExit, r"^rename ssh:dev:work timed out$"):
                 rename(Target("ssh", "work", "dev"), "renamed")
+
+    def test_command_failures_are_transient_only_for_timeouts_and_ssh_connection_errors(self):
+        cases = (
+            (Target("local", "work"), subprocess.TimeoutExpired(["tmux"], 10), True),
+            (Target("ssh", "work", "dev"), subprocess.CalledProcessError(255, ["ssh"], stderr="Connection refused"), True),
+            (Target("ssh", "work", "dev"), subprocess.CalledProcessError(1, ["ssh"], stderr="no session"), False),
+            (Target("local", "work"), subprocess.CalledProcessError(255, ["tmux"], stderr="no server"), False),
+        )
+        for target, error, transient in cases:
+            with self.subTest(target=target, error=error), \
+                    patch("letee.sessions.subprocess.run", side_effect=error):
+                with self.assertRaises(SystemExit) as raised:
+                    sessions._run("probe", target, ("tmux",), timeout=1)
+                self.assertIs(isinstance(raised.exception, TransientError), transient)
+                self.assertIs(raised.exception.__cause__, error)
 
     def test_invalid_names_cannot_mutate_local_or_remote_sessions(self):
         for kind, host in (("local", None), ("ssh", "dev.example")):
