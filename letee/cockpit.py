@@ -1209,29 +1209,39 @@ def switch(
     relay = target.kind == "ssh" and parts and parts[0] == "ssh" and not placeholder
     attachment_id = uuid.uuid4().hex if not placeholder and (relay or debug.enabled) else ""
     env = ()
-    if relay:
-        attach_command = attachment.command(target, attach_command)
-        if not master:
-            # First lookup may have advertised support during cold preparation.
-            master = sessions.warm_master(target.host)
-            if master and entries:
-                parking.reconcile(parking.key(master))
-        values = dict(ATTACHMENT_ID=attachment_id, LAUNCH_ID=launch, SCOPE=tmux.SOCKET, COCKPIT=tmux.SERVER,
-                      MASTER=master, INPUT_ID=input_id or "", SWITCH_ID=switch_id or "")
-        env = tuple(arg for name, value in values.items() for arg in ("-e", f"LETEE_{name}={value}"))
-    if attachment_id:
-        diagnostics.log(
-            "attachment_requested", attachment_id=attachment_id, launch_id=launch,
-            **_switch_fields(target, pane, switch_id, action_id, input_id), agent_id=agent_id,
-        )
-    generation = stage(
-        "respawn",
-        "right_pane_respawn",
-        lambda: _respawn_attachment(pane, attach_command, target, env=env, cache=parking.key(master) if relay else "",
+    argv_file = None
+    try:
+        if relay:
+            attach_command, argv_file = attachment.command(target, attach_command)
+            if not master:
+                # First lookup may have advertised support during cold preparation.
+                master = sessions.warm_master(target.host)
+                if master and entries:
+                    parking.reconcile(parking.key(master))
+            values = dict(ATTACHMENT_ID=attachment_id, LAUNCH_ID=launch, SCOPE=tmux.SOCKET, COCKPIT=tmux.SERVER,
+                          MASTER=master, INPUT_ID=input_id or "", SWITCH_ID=switch_id or "")
+            env = tuple(arg for name, value in values.items() for arg in ("-e", f"LETEE_{name}={value}"))
+        if attachment_id:
+            diagnostics.log(
+                "attachment_requested", attachment_id=attachment_id, launch_id=launch,
+                **_switch_fields(target, pane, switch_id, action_id, input_id), agent_id=agent_id,
+            )
+        def respawn():
+            nonlocal argv_file
+            generation = (
+                _respawn_attachment(pane, attach_command, target, env=env, cache=parking.key(master) if relay else "",
                                     attachment_id=attachment_id)
-        if not placeholder
-        else tmux.tmux("respawn-pane", "-k", "-t", pane, attach_command),
-    )
+                if not placeholder else tmux.tmux("respawn-pane", "-k", "-t", pane, attach_command)
+            )
+            # The helper owns the file as soon as launch is confirmed, before stage reporting.
+            argv_file = None
+            return generation
+
+        generation = stage("respawn", "right_pane_respawn", respawn)
+    except BaseException:
+        if argv_file is not None:
+            argv_file.unlink(missing_ok=True)
+        raise
     replaced()
     if attachment_id and debug.enabled:
         _install_attachment_identity(pane, generation, {
@@ -1558,7 +1568,8 @@ def current_target(*, repair: bool = False) -> Target | None:
         parts = shlex.split(command)
         parsed_command = command
         parsed_target = None
-        if len(parts) >= 7 and parts[:3] == [sys.executable, "-m", "letee.attachment"] and parts[4:6] == ["--", "ssh"]:
+        if (len(parts) >= 6 and parts[:3] == [sys.executable, "-m", "letee.attachment"]
+                and (parts[4] == "--argv-file" or parts[4:6] == ["--", "ssh"])):
             parsed_target = parse_target(parts[3])
             parsed_command = ""
         elif parts and parts[0] == "ssh":

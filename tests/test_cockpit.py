@@ -13,6 +13,14 @@ from letee.names import PaneTarget, Target
 
 
 def setUpModule():
+    original_command = cockpit.attachment.command
+    def stage_command(*args):
+        command, path = original_command(*args)
+        unittest.addModuleCleanup(path.unlink, missing_ok=True)
+        return command, path
+    command_patcher = patch.object(cockpit.attachment, 'command', side_effect=stage_command)
+    command_patcher.start()
+    unittest.addModuleCleanup(command_patcher.stop)
     for name, value in (("reset_ssh_masters", None), ("missing_letee", [])):
         patcher = patch.object(cockpit.sessions, name, return_value=value)
         patcher.start()
@@ -1520,8 +1528,66 @@ class CockpitLayoutTest(unittest.TestCase):
                         cockpit.open_session(target)
                 respawns = [item.args for item in command.call_args_list if item.args[0] == "respawn-pane"]
                 self.assertEqual(len(respawns), 1)
-                expected = ([cockpit.sys.executable, "-m", "letee.attachment", target.format(), "--"] if remote else []) + shlex.split(child)
-                self.assertEqual(shlex.split(respawns[0][respawns[0].index(';') - 1]), expected)
+                actual = shlex.split(respawns[0][respawns[0].index(';') - 1])
+                if remote:
+                    self.assertEqual(actual[:-1], [cockpit.sys.executable, '-m', 'letee.attachment', target.format(), '--argv-file'])
+                    self.assertEqual(json.loads(Path(actual[-1]).read_text()), shlex.split(child))
+                else:
+                    self.assertEqual(actual, shlex.split(child))
+
+    def test_large_remote_respawn_keeps_private_file_until_helper_consumes_it(self):
+        target = Target('ssh', 'work', 'dev')
+        argv = ['ssh', '-t', 'dev', 'private payload\n' * 3000]
+        for diagnostic_failure in (False, True):
+            def execute(*args, **kwargs):
+                if args[0] == 'respawn-pane':
+                    self.assertLess(sum(len(arg.encode()) + 1 for arg in args), 4096)
+                    self.assertNotIn(argv[-1], str(args))
+                    if diagnostic_failure:
+                        raise subprocess.CalledProcessError(1, 'tmux', output=cockpit._RESPAWN_SUCCEEDED + '\n')
+                    return subprocess.CompletedProcess(args, 0, stdout=cockpit._RESPAWN_SUCCEEDED + '\n123\n')
+            with (self.subTest(diagnostic_failure=diagnostic_failure),
+                  patch.object(cockpit, 'right_pane', return_value='%2'),
+                  patch.object(cockpit.sessions, 'warm_master', return_value=''),
+                  patch.object(cockpit.tmux, 'tmux', side_effect=execute) as tmux):
+                cockpit.switch(target, shlex.join(argv))
+            respawn = next(call.args for call in tmux.call_args_list if call.args[0] == 'respawn-pane')
+            path = Path(shlex.split(respawn[respawn.index(';') - 1])[-1])
+            self.assertTrue(path.exists())
+            self.assertEqual(json.loads(path.read_text()), argv)
+
+    def test_confirmed_respawn_retains_argv_file_when_stage_reporting_fails(self):
+        def emit(event, **fields):
+            if event == 'switch_respawn' and fields.get('status') == 'completed':
+                raise OSError('reporting failed')
+        with (patch.object(cockpit, 'right_pane', return_value='%2'),
+              patch.object(cockpit.sessions, 'warm_master', return_value=''),
+              patch.object(cockpit.diagnostics.Diagnostics, 'emit', side_effect=emit),
+              patch.object(cockpit.tmux, 'tmux') as tmux,
+              self.assertRaises(OSError)):
+            cockpit.switch(Target('ssh', 'work', 'dev'), 'ssh dev private')
+        respawn = next(call.args for call in tmux.call_args_list if call.args[0] == 'respawn-pane')
+        path = Path(shlex.split(respawn[respawn.index(';') - 1])[-1])
+        self.assertEqual(json.loads(path.read_text()), ['ssh', 'dev', 'private'])
+
+    def test_remote_argv_file_removed_on_preparation_or_launch_failure(self):
+        original_command = cockpit.attachment.command
+        for failure_stage in ('prepare', 'respawn'):
+            path = None
+            def prepared(*args):
+                nonlocal path
+                command, path = original_command(*args)
+                return command, path
+            with (self.subTest(stage=failure_stage),
+                  patch.object(cockpit, 'right_pane', return_value='%2'),
+                  patch.object(cockpit.sessions, 'warm_master', side_effect=['', OSError('private')] if failure_stage == 'prepare' else ['', '']),
+                  patch.object(cockpit.tmux, 'tmux'),
+                  patch.object(cockpit, '_respawn_attachment', side_effect=OSError('private')),
+                  patch.object(cockpit.attachment, 'command', side_effect=prepared)):
+                with self.assertRaises(OSError):
+                    cockpit.switch(Target('ssh', 'work', 'dev'), 'ssh -t dev private')
+            self.assertIsNotNone(path)
+            self.assertFalse(path.exists())
 
     def test_agent_switch_persists_exact_agent_and_getter_recovers_it(self):
         calls = []
@@ -1549,7 +1615,9 @@ class CockpitLayoutTest(unittest.TestCase):
                 cockpit.switch(target, (lambda: child) if deferred else child)
             respawns = [item.args[item.args.index(";") - 1] if ";" in item.args else item.args[4]
                         for item in command.call_args_list if item.args[0] == "respawn-pane"]
-            self.assertEqual(shlex.split(respawns[-1]), [cockpit.sys.executable, "-m", "letee.attachment", target.format(), "--", *shlex.split(child)])
+            actual = shlex.split(respawns[-1])
+            self.assertEqual(actual[:-1], [cockpit.sys.executable, '-m', 'letee.attachment', target.format(), '--argv-file'])
+            self.assertEqual(json.loads(Path(actual[-1]).read_text()), shlex.split(child))
             self.assertEqual(len(respawns), 2 if deferred else 1)
         with (
             patch.object(cockpit, "right_pane", return_value="%2"),
@@ -1838,19 +1906,21 @@ class CockpitLayoutTest(unittest.TestCase):
 
     def test_current_target_recovers_wrapped_arbitrary_socket_attachment(self):
         target = Target("ssh", "work", "dev")
-        command = shlex.join([cockpit.sys.executable, "-m", "letee.attachment", target.format(), "--", "ssh", "-t", "dev", "tmux -S '/tmp/custom socket' attach-session -t work"])
-        for marker in ("", target.format(), "ssh:dev:other"):
-            with (
-                self.subTest(marker=marker),
-                patch.object(cockpit, "_option", return_value=marker),
-                patch.object(cockpit, "right_pane", return_value="%2"),
-                patch.object(cockpit.tmux, "out", return_value=command),
-                patch.object(cockpit.tmux, "tmux") as tmux_call,
-            ):
-                self.assertEqual(cockpit.current_target(), None if marker.endswith(":other") else target)
-                tmux_call.assert_not_called()
-                self.assertEqual(cockpit.current_target(repair=True), None if marker.endswith(":other") else target)
-                self.assertEqual(tmux_call.call_count, int(marker.endswith(":other")))
+        for args in (['--argv-file', '/already consumed'],
+                     ['--', 'ssh', '-t', 'dev', "tmux -S '/tmp/custom socket' attach-session -t work"]):
+            command = shlex.join([cockpit.sys.executable, '-m', 'letee.attachment', target.format(), *args])
+            for marker in ("", target.format(), "ssh:dev:other"):
+                with (
+                    self.subTest(args=args, marker=marker),
+                    patch.object(cockpit, "_option", return_value=marker),
+                    patch.object(cockpit, "right_pane", return_value="%2"),
+                    patch.object(cockpit.tmux, "out", return_value=command),
+                    patch.object(cockpit.tmux, "tmux") as tmux_call,
+                ):
+                    self.assertEqual(cockpit.current_target(), None if marker.endswith(":other") else target)
+                    tmux_call.assert_not_called()
+                    self.assertEqual(cockpit.current_target(repair=True), None if marker.endswith(":other") else target)
+                    self.assertEqual(tmux_call.call_count, int(marker.endswith(":other")))
 
     def test_current_target_recovers_from_right_pane_command(self):
         with (

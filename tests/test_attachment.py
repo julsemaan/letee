@@ -1,9 +1,11 @@
 """Exercise the relay with real PTYs, never host tmux or SSH."""
 import errno
+import io
 import json
 import os
 import pty
 import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -32,10 +34,10 @@ class AttachmentTests(unittest.TestCase):
         if initial_input:
             os.write(master, initial_input)
             self.assertTrue(select.select([slave], [], [], 5)[0], "input was not queued")
+        command, path = attachment.command(Target('ssh', 'work', 'dev'), shlex.join([sys.executable, '-c', script]))
+        self.addCleanup(path.unlink, missing_ok=True)
         process = subprocess.Popen(
-            [sys.executable, "-c", runner_script] if runner_script else
-            [sys.executable, "-m", "letee.attachment", "ssh:dev:work", "--",
-             sys.executable, "-c", script],
+            [sys.executable, "-c", runner_script] if runner_script else shlex.split(command),
             stdin=slave, stdout=slave, stderr=slave,
             env={**os.environ, "LETEE_ASCII": "1" if ascii_mode else "0", "LETEE_CONFIG_DIR": self.config_dir,
                  "LETEE_DEBUG_LOG": str(debug_log)},
@@ -65,6 +67,59 @@ class AttachmentTests(unittest.TestCase):
                 data += chunk
         self.assertIn(expected, data)
         return data
+
+    def test_private_argv_file_keeps_large_commands_short_and_round_trips(self):
+        target = Target('ssh', 'work', 'dev')
+        argv = ['ssh', '-t', 'dev', 'payload' * 5000, "quotes'\"", 'line\nbreak', 'space here', '$(false); & |', '']
+        directory = Path(self.config_dir) / "space ' $;"
+        directory.mkdir()
+        with patch.object(attachment.tempfile, 'tempdir', str(directory)):
+            command, path = attachment.command(target, shlex.join(argv))
+        self.addCleanup(path.unlink, missing_ok=True)
+        self.assertLess(len(command.encode()), 1024)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(path.read_text()), argv)
+        self.assertEqual(shlex.split(command), [sys.executable, '-m', 'letee.attachment', target.format(), '--argv-file', str(path)])
+        for warm in (False, True):
+            if warm:
+                command, path = attachment.command(target, shlex.join(argv))
+                self.addCleanup(path.unlink, missing_ok=True)
+            def relay(actual_target, actual_argv):
+                self.assertFalse(path.exists())
+                self.assertEqual(actual_argv, argv)
+                return 7
+            with (self.subTest(warm=warm),
+                  patch.dict(os.environ, LETEE_MASTER='/master' if warm else '', LETEE_ATTACHMENT_ID='f' * 32),
+                  patch.object(attachment.sys, 'argv', shlex.split(command)[2:]),
+                  patch('letee.sessions.warm_argv', side_effect=lambda target, args, identity: args) as warm_argv,
+                  patch.object(clipboard.config, 'load_ssh_image_paste', return_value=False),
+                  patch.object(clipboard, 'connection', wraps=clipboard.connection) as connection,
+                  patch.object(attachment, 'run', side_effect=relay)):
+                self.assertEqual(attachment.main(), 7)
+                if warm:
+                    warm_argv.assert_called_once_with(target, argv, 'f' * 32)
+                    connection.assert_not_called()
+                else:
+                    connection.assert_called_once_with(target, argv)
+
+    def test_argv_file_is_removed_when_staging_or_decoding_fails(self):
+        target = Target('ssh', 'work', 'dev')
+        with (patch.object(attachment.tempfile, 'tempdir', self.config_dir),
+              patch.object(attachment.json, 'dump', side_effect=OSError('SECRET payload')),
+              self.assertRaises(OSError)):
+            attachment.command(target, 'ssh dev private')
+        self.assertEqual(list(Path(self.config_dir).glob('letee-attachment-*')), [])
+        for contents in ('SECRET invalid json', '{"secret": "SECRET"}', '[1]'):
+            path = Path(self.config_dir) / 'argv.json'
+            path.write_text(contents)
+            with (self.subTest(contents=contents),
+                  patch.object(attachment.sys, 'argv', ['attachment', target.format(), '--argv-file', str(path)]),
+                  patch.object(attachment.sys, 'stderr', new_callable=io.StringIO) as stderr,
+                  patch.object(attachment, 'run') as run):
+                self.assertEqual(attachment.main(), 1)
+                self.assertFalse(path.exists())
+                self.assertNotIn('SECRET', stderr.getvalue())
+                run.assert_not_called()
 
     def test_optional_setup_fallback_runs_attachment_once_and_preserves_exit(self):
         import json
@@ -227,10 +282,9 @@ raise SystemExit(attachment.run(Target('ssh', 'work', 'dev'), ['unused']))
 
     def test_connection_failure_is_visible_and_nonzero(self):
         from letee import attachment
-        self.assertIn("letee.attachment", attachment.command(
-            Target('ssh', 'work', 'dev'),
-            "ssh -t dev true",
-        ))
+        command, path = attachment.command(Target('ssh', 'work', 'dev'), "ssh -t dev true")
+        self.addCleanup(path.unlink, missing_ok=True)
+        self.assertIn("letee.attachment", command)
         process, master, _, _ = self.start("raise SystemExit('connection refused')")
         self.read_until(master, b"connection refused")
         self.assertEqual(process.wait(timeout=5), 1)

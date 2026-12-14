@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import errno
+import json
 import locale
 import os
+from pathlib import Path
 import pty
 import select
 import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import tty
@@ -39,8 +42,18 @@ def animation_data(target: Target, title: str) -> tuple[str, list[tuple[int, str
                   for index, (color, frame) in enumerate(zip(colors, frames))]
 
 
-def command(target: Target, child_command: str) -> str:
-    return shlex.join((sys.executable, "-m", "letee.attachment", target.format(), "--", *shlex.split(child_command)))
+def command(target: Target, child_command: str) -> tuple[str, Path]:
+    """Stage private SSH argv outside tmux's command-size limit; caller owns cleanup until launch."""
+    argv = shlex.split(child_command)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="letee-attachment-", delete=False) as file:
+        path = Path(file.name)
+        try:
+            json.dump(argv, file)
+            file.flush()
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+    return shlex.join((sys.executable, "-m", "letee.attachment", target.format(), "--argv-file", str(path))), path
 
 
 def _write(fd: int, data: bytes) -> None:
@@ -193,6 +206,16 @@ def run(target: Target, argv: list[str]) -> int:
 def main() -> int:
     target = parse_target(sys.argv[1])
     try:
+        if sys.argv[2] == '--argv-file':
+            path = Path(sys.argv[3])
+            try:
+                argv = json.loads(path.read_text(encoding='utf-8'))
+            finally:
+                path.unlink(missing_ok=True)
+            if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
+                raise ValueError('invalid attachment argv')
+        else:
+            argv = sys.argv[3:]
         with diagnostics.get_diagnostics().context(
             target=target.format(), pane=os.environ.get('TMUX_PANE'),
             attachment_id=os.environ.get('LETEE_ATTACHMENT_ID'), launch_id=os.environ.get('LETEE_LAUNCH_ID'),
@@ -202,14 +225,14 @@ def main() -> int:
             if os.environ.get('LETEE_MASTER'):
                 from . import sessions
                 try:
-                    argv = sessions.warm_argv(target, sys.argv[3:], os.environ['LETEE_ATTACHMENT_ID'])
+                    argv = sessions.warm_argv(target, argv, os.environ['LETEE_ATTACHMENT_ID'])
                 except ValueError:
                     # Unknown older command shape. No child has started yet.
                     diagnostics.log('attachment_helper_unavailable', reason='command')
                     os.environ.pop('LETEE_MASTER', None)
                 else:
                     return run(target, argv)
-            with clipboard.connection(target, sys.argv[3:]) as argv:
+            with clipboard.connection(target, argv) as argv:
                 return run(target, argv)
     except (OSError, ValueError, subprocess.SubprocessError):
         # SSH argv contains a per-connection secret. Never print exception arguments.
