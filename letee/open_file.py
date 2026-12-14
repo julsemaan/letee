@@ -14,10 +14,10 @@ from urllib.parse import unquote, urlsplit
 
 
 # The filename enters Lua only through _A, never through Ex or Lua source.
-# win_set_buf hides the previous buffer without discarding unsaved changes.
 _OPEN_LUA = (
     '(function() local a = _A; local b = vim.fn.bufadd(a[1]); vim.fn.bufload(b); '
-    'vim.api.nvim_win_set_buf(0, b); '
+    'local w = vim.fn.win_findbuf(b)[1]; '
+    'if w then vim.api.nvim_set_current_win(w); else vim.cmd("tab sbuffer " .. b); end; '
     'if a[2] then '
     'vim.api.nvim_win_set_cursor(0, {math.min(a[2], vim.api.nvim_buf_line_count(b)), 0}); end; '
     'return 1 end)()'
