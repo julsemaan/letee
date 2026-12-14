@@ -32,6 +32,7 @@ from .names import INNER_SERVER_SOCKET, SESSION_ID_RE, PaneTarget, Target, Windo
 
 OVERLAY_FILE = Path(__file__).with_name("tmux-overlay.conf")
 REMOTE_OVERLAY_PATH = "~/.config/letee/tmux-overlay.conf"
+OPEN_FILE_FILE = Path(__file__).with_name("open_file.py")
 # Atomic remote install: private dir, temp file, rename. Unconditional rewrite
 # replaces stale remote copies whenever letee ships an updated overlay.
 _SSH_INSTALL_OVERLAY = (
@@ -39,6 +40,11 @@ _SSH_INSTALL_OVERLAY = (
     " && tmp=$(mktemp ~/.config/letee/.tmux-overlay.conf.XXXXXX)"
     " && trap 'rm -f \"$tmp\"' 0 HUP INT TERM"
     " && cat > \"$tmp\" && mv \"$tmp\" ~/.config/letee/tmux-overlay.conf"
+    " && trap - 0 HUP INT TERM"
+    " && tmp=$(mktemp ~/.config/letee/.open_file.py.XXXXXX)"
+    " && trap 'rm -f \"$tmp\"' 0 HUP INT TERM"
+    f" && printf %s {shlex.quote(OPEN_FILE_FILE.read_text())} > \"$tmp\""
+    " && mv \"$tmp\" ~/.config/letee/open_file.py"
     " && trap - 0 HUP INT TERM"
 )
 
@@ -691,9 +697,15 @@ def _run_inner(operation: str, target: Target, argv: tuple[str, ...], **kwargs: 
     return _run(operation, target, ssh_command(target.host or "", shell_join(argv)), **kwargs)
 
 
+def _remote_overlay_contents() -> str:
+    # Remote letee may predate open-file. Ship the stdlib helper alongside the
+    # overlay and run it with the tmux binary already exposed on PATH.
+    return OVERLAY_FILE.read_text().replace("letee open-file", 'python3 "$HOME/.config/letee/open_file.py"')
+
+
 @_session_operation("sessions.overlay_install")
 def _install_overlay(target: Target) -> None:
-    _run("overlay", target, ssh_command(target.host or "", _SSH_INSTALL_OVERLAY), input=OVERLAY_FILE.read_text())
+    _run("overlay", target, ssh_command(target.host or "", _SSH_INSTALL_OVERLAY), input=_remote_overlay_contents())
 
 
 def _overlay_source(target: Target) -> str:
@@ -708,7 +720,7 @@ def _remote_attach_command(
     if overlay:
         with diagnostics.operation("sessions.overlay_install"):
             # Only the installer reads the pipe; attachment keeps the terminal stdin.
-            contents = shlex.quote(OVERLAY_FILE.read_text())
+            contents = shlex.quote(_remote_overlay_contents())
             prefix = f"printf %s {contents} | ( {_SSH_INSTALL_OVERLAY} ) && "
             command = prefix + command
             paste_command = prefix + paste_command

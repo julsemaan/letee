@@ -9,7 +9,7 @@ import stat
 import subprocess
 import sys
 
-from . import __version__, agents, config, cockpit, diagnostics, operations, resurrect, sessions, tmux
+from . import __version__, agents, config, cockpit, diagnostics, open_file, operations, resurrect, sessions, tmux
 from .config import ensure_config
 from .discovery import discover
 from .entrypoint import run_warm
@@ -32,6 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("cockpit", help="launch or attach cockpit")
     sub.add_parser("version", help="show letee version")
     sub.add_parser("paste-image", help="save the laptop clipboard image and print its path")
+    open_file.add_arguments(sub.add_parser("open-file", help="open a file link in this window's Neovim"))
     sub.add_parser("sidebar", help=argparse.SUPPRESS)
     sub.add_parser("finder", help=argparse.SUPPRESS)
     sub.add_parser("tmux-path", help=argparse.SUPPRESS)
@@ -242,6 +243,8 @@ def main(argv: list[str] | None = None) -> int:
         diagnostics.flush()
         os.execvpe(executable, [executable, *tmux_args], sessions.bundle_env())
     args = build_parser().parse_args(argv)
+    if args.command == "open-file":
+        return open_file.dispatch(args, tmux=tmux.tmux_executable())
     if args.command == "paste-image":
         from . import clipboard
         try:

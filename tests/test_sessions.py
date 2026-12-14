@@ -1516,7 +1516,8 @@ class TmuxOverlayTest(unittest.TestCase):
                 "dev", sessions._SSH_INSTALL_OVERLAY,
             ),
         )
-        self.assertEqual(install.kwargs["input"], sessions.OVERLAY_FILE.read_text())
+        self.assertEqual(install.kwargs["input"], sessions._remote_overlay_contents())
+        self.assertIn('python3 "$HOME/.config/letee/open_file.py"', install.kwargs["input"])
         self.assertTrue(create_call.args[0][-1].startswith("tmux -L letee.inner new-session -d -s work && { tmux -L letee.inner source-file ~/.config/letee/tmux-overlay.conf; "))
         self.assertTrue(create_call.args[0][-1].endswith("letee_overlay_rc=$?; printf 'LETEE_DIAG overlay %s\\n' \"$letee_overlay_rc\"; true; }"))
         self.assertTrue(shlex.split(attach)[-1].endswith(
@@ -1587,6 +1588,17 @@ class TmuxOverlayTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             installed = root / ".config/letee/tmux-overlay.conf"
             self.assertEqual(installed.read_text(), overlay)
+            opener = installed.with_name("open_file.py")
+            self.assertEqual(opener.read_text(), sessions.OPEN_FILE_FILE.read_text())
+            self.assertEqual(opener.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(installed.parent.glob(".open_file.py.*")), [])
+            # Runs without importing letee or relying on a remotely installed version.
+            result = subprocess.run(
+                [sys.executable, "-I", str(opener), "--socket", "relative", "--pane", "%1", "letee-open:///tmp/a"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("socket must be absolute", result.stderr)
             self.assertEqual(installed.stat().st_mode & 0o777, 0o600)
             self.assertEqual(installed.parent.stat().st_mode & 0o777, 0o700)
             self.assertEqual(list(installed.parent.glob(".tmux-overlay.conf.*")), [])
@@ -1813,7 +1825,20 @@ class TmuxOverlayFileTest(unittest.TestCase):
     def test_shipped_overlay_scopes_all_set_commands(self):
         for line in self.commands:
             if line.strip().startswith("set "):
-                self.assertRegex(line.strip(), r"^set -(g|s|ag|gF) \S+ .+$")
+                self.assertRegex(line.strip(), r"^set -(g|s|ag|gF|su? -t =) \S+( .+)?$")
+
+    def test_file_clicks_are_inner_only_quoted_and_other_events_are_forwarded(self):
+        feature = self.overlay.split('# File links belong to the inner server,', 1)[1]
+        self.assertIn('#{&&:#{>=:#{version},3.4},#{m:*/letee.inner,#{socket_path}}}', feature)
+        self.assertIn("bind -n C-MouseDown1Pane", feature)
+        self.assertIn("#{m:letee-open:///*,#{mouse_hyperlink}}", feature)
+        for field in ("socket_path", "mouse_pane", "mouse_hyperlink"):
+            self.assertIn("#{q:" + field + "}", feature)
+        self.assertEqual(feature.count("} { send-keys -M }"), 3)
+        self.assertIn("set -s -t = '@letee_open_file_click_#{client_pid}' 1", feature)
+        for key in ("C-MouseUp1Pane", "MouseUp1Pane"):
+            self.assertIn(f"bind -n {key} if-shell -F -t = '#{{E:##{{@letee_open_file_click_#{{client_pid}}#}}}}'", feature)
+        self.assertEqual(feature.count("set -su -t = '@letee_open_file_click_#{client_pid}'"), 2)
 
     def test_package_ships_the_overlay_file(self):
         pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
