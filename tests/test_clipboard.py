@@ -328,7 +328,7 @@ class ClipboardTest(unittest.TestCase):
               patch.object(clipboard.subprocess, "run", side_effect=self.remote_setup_result) as run):
             with clipboard.connection(Target("ssh", "s", "user@h"), argv) as actual:
                 self.assertEqual(actual[1:7], ["-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no"])
-                self.assertIn("ExitOnForwardFailure=yes", actual)
+                self.assertNotIn("ExitOnForwardFailure=yes", actual)
                 self.assertIn("-R", actual)
                 self.assertEqual(actual[-3:-1], argv[-3:-1])
                 self.assertIn("paste attach", actual[-1])
@@ -650,6 +650,9 @@ class ClipboardTest(unittest.TestCase):
         directory = self.root / ("a" * 32)
         clipboard.private_directory(directory)
         sock = directory / "b-1234567890abcdef.sock"
+        server = socket.socket(socket.AF_UNIX)
+        self.addCleanup(server.close)
+        server.bind(str(sock))
         env = {"PI_PASTE_DIR": str(directory), "PI_PASTE_SOCKET": str(sock), "PI_PASTE_TOKEN": "b" * 64}
         base = ["/explicit/tmux", "-S", "/scratch/sock"]
         def run(argv, **kwargs):
@@ -672,6 +675,20 @@ class ClipboardTest(unittest.TestCase):
         self.assertNotIn("PI_PASTE_SOCKET", child.call_args.kwargs["env"])
         self.assertEqual(execute.call_args_list[0].args[0], [*base, "has-session", "-t", "=s"])
         self.assertEqual(execute.call_args_list[1].args[0], [*base, "set-environment", "-t", "=s", "PI_PASTE_DIR", str(directory)])
+        self.assertFalse((directory / "connection.json").exists())
+
+    def test_attach_without_forwarded_socket_runs_plain(self):
+        directory = clipboard.private_directory(self.root / ("a" * 32))
+        sock = directory / "b-1234567890abcdef.sock"
+        env = {"PI_PASTE_DIR": str(directory), "PI_PASTE_SOCKET": str(sock), "PI_PASTE_TOKEN": "b" * 64}
+        with (patch.dict(os.environ, env), patch.object(clipboard, "validate_remote_directory", return_value=directory),
+              patch.object(clipboard.subprocess, "run") as run,
+              patch.object(clipboard.subprocess, "Popen") as child):
+            child.return_value.wait.return_value = 0
+            self.assertEqual(clipboard.attach("s", self.base, "original"), 0)
+        run.assert_not_called()
+        for key in ("PI_PASTE_DIR", "PI_PASTE_TOKEN", "PI_PASTE_SOCKET"):
+            self.assertNotIn(key, child.call_args.kwargs["env"])
         self.assertFalse((directory / "connection.json").exists())
 
 

@@ -436,7 +436,7 @@ def connection(target: Target, argv: list[str]):
                     attachment_argv = [*argv[:-1], f"{env} {command}"]
                 else:
                     attachment_argv = [argv[0], "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
-                                       "-o", "ExitOnForwardFailure=yes", "-R", forwarding,
+                                       "-R", forwarding,
                                        *argv[1:-1], f"{env} {command}"]
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
@@ -489,10 +489,12 @@ def attach(session: str, tmux_base_json: str, command: str) -> int:
     try:
         info = socket.lstat()
     except FileNotFoundError:
-        pass
+        # sshd binds the forward before starting the session, so a missing socket means it was denied.
+        forwarded = False
     else:
         if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
             raise ValueError("Image paste forwarding path must be an owned Unix socket")
+        forwarded = True
     try:
         if not re.fullmatch(r"[a-f0-9]{64}", token):
             raise ValueError("Invalid image paste connection token")
@@ -504,12 +506,14 @@ def attach(session: str, tmux_base_json: str, command: str) -> int:
             info = os.fstat(lock.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
                 raise ValueError("Image paste owner lock must be an owned private 0600 file")
-            # A competing owner keeps paste; this attachment still runs, without it.
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                owned = True
-            except BlockingIOError:
-                owned = False
+            # A denied forward or a competing owner leaves this attachment running without paste.
+            owned = False
+            if forwarded:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    owned = True
+                except BlockingIOError:
+                    pass
             child = None
             temporary = None
             try:
