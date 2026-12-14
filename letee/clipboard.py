@@ -74,23 +74,57 @@ def daemon_path() -> Path:
 
 
 def paste_image() -> int:
-    """Save one clipboard image without Node, Pi, or profile helper files."""
+    """Save one clipboard image and print its path.
+
+    Remote panes use the forwarded bridge. Local panes without a bridge start
+    the laptop daemon for a single request.
+    """
+    directory = _bridge_directory()
+    if directory is not None:
+        data, extension = _request_paste_image(directory)
+    elif os.environ.get("SSH_CONNECTION"):
+        if os.environ.get("TMUX") and os.environ.get("TMUX_PANE"):
+            raise ValueError("No clipboard bridge in this tmux session. Reattach through Letee")
+        raise ValueError("No clipboard bridge. Run this command in a remote Letee pane")
+    else:
+        data, extension = _local_paste_image()
+    print(_save_pasted_image(data, extension))
+    return 0
+
+
+def _bridge_directory() -> Path | None:
+    """The pane's bridge directory; the tmux session wins over a stale shell value."""
     from . import tmux
-    env = os.environ.copy()
-    if env.get("TMUX") and env.get("TMUX_PANE"):
+    if os.environ.get("TMUX") and os.environ.get("TMUX_PANE"):
         result = subprocess.run(
-            [tmux.tmux_executable(), "-S", env["TMUX"].split(",", 1)[0],
-             "show-environment", "-t", env["TMUX_PANE"], "PI_PASTE_DIR"],
+            [tmux.tmux_executable(), "-S", os.environ["TMUX"].split(",", 1)[0],
+             "show-environment", "-t", os.environ["TMUX_PANE"], "PI_PASTE_DIR"],
             check=False, capture_output=True, text=True, timeout=config.load_timing().local_command_timeout,
         )
         if result.returncode or not result.stdout.startswith("PI_PASTE_DIR="):
-            raise ValueError("No clipboard bridge in this tmux session. Reattach through Letee")
-        env["PI_PASTE_DIR"] = result.stdout.removeprefix("PI_PASTE_DIR=").strip()
-    if not env.get("PI_PASTE_DIR"):
-        raise ValueError("No clipboard bridge. Run this command in a remote Letee pane")
-    data, extension = _request_paste_image(Path(env["PI_PASTE_DIR"]))
-    print(_save_pasted_image(data, extension))
-    return 0
+            return None
+        value = result.stdout.removeprefix("PI_PASTE_DIR=").strip()
+    else:
+        value = os.environ.get("PI_PASTE_DIR", "")
+    return Path(value) if value else None
+
+
+def _local_paste_image() -> tuple[bytes, str]:
+    daemon = daemon_path()
+    if not daemon.is_file():
+        raise ValueError("Local image paste needs the ssh-paste-image package")
+    with tempfile.TemporaryDirectory(prefix="lp-", dir="/tmp") as scratch:
+        local_socket = Path(scratch) / "s.sock"
+        token = secrets.token_hex(32)
+        child = _daemon(daemon, local_socket, token)
+        try:
+            try:
+                _wait_daemon(child, local_socket, time.monotonic() + SETUP_TIMEOUT)
+            except (ValueError, TimeoutError):
+                raise ValueError("Local clipboard daemon failed to start") from None
+            return _query_daemon(str(local_socket), token)
+        finally:
+            _stop(child)
 
 
 def _request_paste_image(directory: Path) -> tuple[bytes, str]:
@@ -104,7 +138,11 @@ def _request_paste_image(directory: Path) -> tuple[bytes, str]:
     info = Path(address).lstat()
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
         raise ValueError("Paste socket must be an owned non-symlink Unix socket")
-    request = json.dumps({"version": 1, "method": "paste.get", "token": connection["token"], "maxBytes": PASTE_MAX_BYTES}).encode() + b"\n"
+    return _query_daemon(address, connection["token"])
+
+
+def _query_daemon(address: str, token: str) -> tuple[bytes, str]:
+    request = json.dumps({"version": 1, "method": "paste.get", "token": token, "maxBytes": PASTE_MAX_BYTES}).encode() + b"\n"
     # Image-only client: base64 plus bounded JSON metadata, not escaped clipboard text.
     limit = 4 * ((PASTE_MAX_BYTES + 2) // 3) + 4096
     frame = bytearray()
@@ -139,7 +177,7 @@ def _request_paste_image(directory: Path) -> tuple[bytes, str]:
         raise ValueError("Invalid clipboard daemon response")
     if not response["ok"]:
         error = response.get("error")
-        message = error.replace(connection["token"], "[redacted]")[:512] if isinstance(error, str) else "Clipboard daemon returned an error"
+        message = error.replace(token, "[redacted]")[:512] if isinstance(error, str) else "Clipboard daemon returned an error"
         raise ValueError(message)
     payload = response.get("payload")
     if not isinstance(payload, dict) or payload.get("kind") != "image":

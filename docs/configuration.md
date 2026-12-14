@@ -96,6 +96,10 @@ from their current tmux session automatically. Text-only or empty clipboards and
 disconnected bridges return a nonzero status without printing clipboard contents.
 Saved host-side images remain in `/tmp` until you or the system removes them.
 
+In a local Letee pane, `letee paste-image` starts the laptop daemon for one
+request instead of using a bridge. It needs the same laptop setup: Node.js,
+`wl-paste` or `xclip`, and the profile `ssh-paste-image` package.
+
 With a warm-capable remote, the terminal opens before the bridge is ready. Each verified visit starts a local daemon and gets a fresh token and reverse Unix-socket forward. Switching away or detaching stops the daemon. Cleanup cancels only that forward and leaves the SSH master running. If paste fails immediately after a switch, try again once the connection is ready.
 
 Only one visit can own image paste on a remote tmux server at a time. A missing daemon, forward failure or competing owner leaves the terminal usable. Running Pi reads updated credentials from a directory tied to the live session. Restart Pi if it started before the session had a paste directory or if you upgraded from the older bridge.

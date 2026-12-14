@@ -53,15 +53,19 @@ class PasteImageTest(unittest.TestCase):
 
     @contextlib.contextmanager
     def bridge(self, response=None, *, raw=None, token=TOKEN, name="b-1234567890abcdef.sock",
-               delay=0, interval=0, max_bytes=None):
-        """One bounded connection; exceptions in the server thread fail the test."""
-        path = self.directory / name
+               delay=0, interval=0, max_bytes=None, path=None):
+        """One bounded connection; exceptions in the server thread fail the test.
+
+        An explicit path serves a bare socket without bridge metadata."""
+        bare = path is not None
+        path = Path(path) if bare else self.directory / name
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.addCleanup(server.close)
         server.bind(str(path))
         server.listen(1)
         server.settimeout(2)
-        self.write_metadata(path, token)
+        if not bare:
+            self.write_metadata(path, token)
         wire = raw if raw is not None else (json.dumps(response or image_response()) + "\n").encode()
         requests, failures = [], []
         stop = threading.Event()
@@ -156,19 +160,74 @@ class PasteImageTest(unittest.TestCase):
                    subprocess.CompletedProcess([], 0, "PI_PASTE_DIR=\n"))
         for result in results:
             with (self.subTest(result=result),
-                  patch.dict(os.environ, {"TMUX": "/private/socket,123,0", "TMUX_PANE": "%4"}),
+                  patch.dict(os.environ, {"TMUX": "/private/socket,123,0", "TMUX_PANE": "%4", "SSH_CONNECTION": "1 2 3 4"}),
                   patch("letee.tmux.tmux_executable", return_value="/bundled/tmux"),
+                  patch.object(clipboard, "_daemon", side_effect=AssertionError("Must not spawn")),
                   patch.object(clipboard.subprocess, "run", return_value=result) as run):
                 with self.assertRaisesRegex(ValueError, "bridge"):
                     clipboard.paste_image()
                 self.assertEqual(run.call_count, 1)
 
     def test_missing_bridge_does_not_check_package_or_spawn(self):
-        with (patch.dict(os.environ, {}, clear=True),
+        with (patch.dict(os.environ, {"SSH_CONNECTION": "1 2 3 4"}, clear=True),
               patch.object(clipboard, "daemon_path", side_effect=AssertionError("Package must not be checked"))):
             with self.assertRaisesRegex(ValueError, "bridge"):
                 clipboard.paste_image()
         self.run_mock.assert_not_called()
+
+    @contextlib.contextmanager
+    def local_daemon(self, *, exits=False):
+        """Fake laptop daemon: serves the socket path paste_image() hands to _daemon."""
+        package = self.root / "daemon-cli.js"
+        package.touch()
+        child = unittest.mock.Mock()
+        child.poll.return_value = 1 if exits else None
+        state = {}
+        servers = contextlib.ExitStack()
+
+        def spawn(daemon, local_socket, token):
+            self.assertEqual(daemon, package)
+            state["socket"] = local_socket
+            if not exits:
+                servers.enter_context(self.bridge(token=token, path=local_socket))
+            return child
+
+        with (servers, patch.object(clipboard, "daemon_path", return_value=package),
+              patch.object(clipboard, "_daemon", side_effect=spawn) as daemon,
+              patch.object(clipboard, "_stop") as stop):
+            yield state, daemon
+        stop.assert_called_once_with(child)
+        self.assertFalse(state["socket"].parent.exists())
+
+    def test_local_pane_without_bridge_uses_laptop_daemon(self):
+        with (patch.dict(os.environ, {}, clear=True), self.local_daemon() as (state, daemon),
+              patch.object(clipboard, "PASTE_IMAGE_DIR", self.output),
+              contextlib.redirect_stdout(io.StringIO()) as stdout):
+            self.assertEqual(clipboard.paste_image(), 0)
+        daemon.assert_called_once()
+        self.assertEqual(Path(stdout.getvalue().strip()).read_bytes(), PNG)
+        self.run_mock.assert_not_called()
+
+    def test_tmux_pane_without_bridge_falls_back_to_local(self):
+        with (patch.dict(os.environ, {"TMUX": "/private/socket,123,0", "TMUX_PANE": "%4"}, clear=True),
+              patch("letee.tmux.tmux_executable", return_value="/bundled/tmux"),
+              patch.object(clipboard.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "")),
+              self.local_daemon(), patch.object(clipboard, "PASTE_IMAGE_DIR", self.output),
+              contextlib.redirect_stdout(io.StringIO()) as stdout):
+            self.assertEqual(clipboard.paste_image(), 0)
+        self.assertEqual(Path(stdout.getvalue().strip()).read_bytes(), PNG)
+
+    def test_local_paste_requires_package(self):
+        with (patch.dict(os.environ, {}, clear=True),
+              patch.object(clipboard, "daemon_path", return_value=self.root / "missing.js"),
+              patch.object(clipboard, "_daemon", side_effect=AssertionError("Must not spawn"))):
+            with self.assertRaisesRegex(ValueError, "ssh-paste-image package"):
+                clipboard.paste_image()
+
+    def test_local_daemon_that_exits_early_is_reported_and_stopped(self):
+        with patch.dict(os.environ, {}, clear=True), self.local_daemon(exits=True):
+            with self.assertRaisesRegex(ValueError, "Local clipboard daemon failed to start"):
+                clipboard.paste_image()
 
     def test_socket_errors_are_reported_without_traceback_or_stdout(self):
         for failure in (ValueError("No clipboard bridge"), ConnectionRefusedError("Bridge disconnected"),
