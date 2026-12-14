@@ -17,6 +17,9 @@ FORMAT = '\t'.join('#{' + name + '}' for name in (
     'pane_pid', 'pane_dead', '@letee_attachment_generation', '@letee_attachment_id',
     '@letee_attachment_target', '@letee_cache', '@letee_used', 'pane_width', 'pane_height',
 )) + '\t.'
+# tmux next-3.9 shows popups as floating panes in the cockpit window, and {right} can resolve to one.
+TILED = '#{!=:#{pane_floating_flag},1}'
+RIGHT = f'#{{&&:{TILED},#{{pane_at_right}}}}'
 
 
 @dataclass(frozen=True)
@@ -53,8 +56,7 @@ def snapshot(rows, entries: list[Entry]) -> str | None:
 
 
 def rows() -> list[str]:
-    # tmux next-3.9 shows popups as floating panes in the cockpit window.
-    return tmux.out('list-panes', '-s', '-t', tmux.SESSION, '-f', '#{!=:#{pane_floating_flag},1}',
+    return tmux.out('list-panes', '-s', '-t', tmux.SESSION, '-f', TILED,
                     '-F', FORMAT, check=False).splitlines()
 
 
@@ -209,7 +211,8 @@ def exchange(entries: list[Entry], right: str, target: Target, master: str, laun
             queue.append(f'kill-pane -t {right}')
     if hit:
         queue.extend([markers(slot), clear_bell(hit), f'select-pane -Z -t {slot}'])
-    queue.append("display-message -p -t 'letee:cockpit.{right}' '#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{@letee_startup_launch}\t#{session_attached}'")
+    queue.append(f"list-panes -t {tmux.SESSION}:{tmux.WINDOW} -f '{RIGHT}' "
+                 "-F '#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{@letee_startup_launch}\t#{session_attached}'")
     guard = f'#{{&&:#{{==:#{{window_name}},cockpit}},#{{==:#{{@letee_right_pane}},{right}}}}}'
     if outgoing:
         guard = f'#{{&&:{guard},#{{==:#{{pane_pid}},{outgoing.pid}}}}}'
@@ -231,7 +234,7 @@ def exchange(entries: list[Entry], right: str, target: Target, master: str, laun
                 raise SystemExit('Remote attachment is no longer available')
         return slot, bool(hit)
     except BaseException:
-        actual = tmux.out('display-message', '-p', '-t', 'letee:cockpit.{right}', '#{pane_id}', check=False)
+        actual = tmux.out('list-panes', '-t', f'{tmux.SESSION}:{tmux.WINDOW}', '-f', RIGHT, '-F', '#{pane_id}', check=False)
         if actual in (slot, right):
             tmux.tmux('set-option', '-t', tmux.SESSION, '@letee_right_pane', actual, check=False)
         if hit:

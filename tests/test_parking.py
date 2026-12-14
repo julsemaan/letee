@@ -20,6 +20,16 @@ class ParkingTests(unittest.TestCase):
         args = self.out.call_args.args
         self.assertEqual(args[args.index('-f') + 1], '#{!=:#{pane_floating_flag},1}')
 
+    def test_promotion_ignores_floating_popup_when_finding_right_pane(self):
+        # With Find open, next-3.9 resolves {right} to the floating popup.
+        self.out.side_effect = ['%3\t999\t0\tlaunch\t1', '%3']
+        with patch.object(parking.tmux, 'tmux'), self.assertRaises(SystemExit):
+            self.exchange([self.a, self.b], '%2', Target('ssh', 'b', 'h'))
+        verify, recover = (c.args for c in self.out.call_args_list)
+        self.assertIn(f"list-panes -t letee:cockpit -f '{parking.RIGHT}'", verify[-1])
+        self.assertNotIn('{right}', verify[-1])
+        self.assertEqual(recover[:5], ('list-panes', '-t', 'letee:cockpit', '-f', parking.RIGHT))
+
     def test_cockpit_stays_valid_while_popup_is_open(self):
         # next-3.9 lists the Find popup as a floating pane; tmux drops it when -f is passed.
         rows = [f'cockpit\t1\t%1\t%2\t%{n}\t55\t0\t\t\t\t\t0\t80\t24\t.' for n in (1, 2, 9)]
