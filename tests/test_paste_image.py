@@ -145,14 +145,14 @@ class PasteImageTest(unittest.TestCase):
         self.run_mock.assert_not_called()
 
     def test_current_tmux_session_overrides_stale_shell_environment(self):
-        with (patch.dict(os.environ, {"TMUX": "/private/socket,123,0", "TMUX_PANE": "%4", "PI_PASTE_DIR": "/stale"}),
+        with (patch.dict(os.environ, {"TMUX": "/private/so,cket,123,0", "TMUX_PANE": "%4", "PI_PASTE_DIR": "/stale"}),
               patch("letee.tmux.tmux_executable", return_value="/bundled/tmux"),
               patch.object(clipboard.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, f"PI_PASTE_DIR={self.directory}\n")) as run,
               self.bridge(), patch.object(clipboard, "PASTE_IMAGE_DIR", self.output),
               contextlib.redirect_stdout(io.StringIO())):
             self.assertEqual(clipboard.paste_image(), 0)
         self.assertEqual(run.call_count, 1)
-        self.assertEqual(run.call_args.args[0], ["/bundled/tmux", "-S", "/private/socket", "show-environment", "-t", "%4", "PI_PASTE_DIR"])
+        self.assertEqual(run.call_args.args[0], ["/bundled/tmux", "-S", "/private/so,cket", "show-environment", "-t", "%4", "PI_PASTE_DIR"])
         self.assertGreater(run.call_args.kwargs["timeout"], 0)
 
     def test_failed_session_lookup_never_uses_stale_directory(self):

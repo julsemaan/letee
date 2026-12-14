@@ -97,7 +97,7 @@ def _bridge_directory() -> Path | None:
     from . import tmux
     if os.environ.get("TMUX") and os.environ.get("TMUX_PANE"):
         result = subprocess.run(
-            [tmux.tmux_executable(), "-S", os.environ["TMUX"].split(",", 1)[0],
+            [tmux.tmux_executable(), "-S", os.environ["TMUX"].rsplit(",", 2)[0],
              "show-environment", "-t", os.environ["TMUX_PANE"], "PI_PASTE_DIR"],
             check=False, capture_output=True, text=True, timeout=config.load_timing().local_command_timeout,
         )
