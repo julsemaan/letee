@@ -134,6 +134,7 @@ class RealNvimTest(unittest.TestCase):
                                     check=True, capture_output=True, text=True, timeout=5).stdout.strip()
 
                 old = int(expr("bufnr('%')"))
+                original_tab = expr("nvim_get_current_tabpage()")
                 expr("setline(1, 'unsaved scratch text')")
                 path = Path(directory) / "a' | call system('touch INJECTED') | 雪\n%20.txt"
                 path.write_text("one\ntwo\nthree\n")
@@ -154,6 +155,10 @@ class RealNvimTest(unittest.TestCase):
                 with patch.object(open_file.subprocess, "run", side_effect=run):
                     open_file.open_uri("/tmp/inner socket", "%9", "letee-open://" + quote(str(path)) + "?line=42")
                 self.assertEqual(json.loads(expr("json_encode(expand('%:p'))")), str(path))
+                tabs = json.loads(expr("json_encode(nvim_list_tabpages())"))
+                target_tab = expr("nvim_get_current_tabpage()")
+                target_win = expr("nvim_get_current_win()")
+                self.assertEqual(tabs, [int(original_tab), int(target_tab)])
                 self.assertEqual(expr("line('.')"), "3")
                 self.assertEqual(expr(f"getbufvar({old}, '&modified')"), "1")
                 self.assertEqual(json.loads(expr(f"json_encode(getbufline({old}, 1, '$'))")), ["unsaved scratch text"])
@@ -161,23 +166,40 @@ class RealNvimTest(unittest.TestCase):
                 # Reopening an already modified target without a line must neither
                 # reload its contents nor reset the cursor.
                 expr("setline(1, 'unsaved target text')")
+                target = expr("bufnr('%')")
+                expr("execute('tabprevious')")
+                self.assertEqual(expr("nvim_get_current_tabpage()"), original_tab)
                 with patch.object(open_file.subprocess, "run", side_effect=run):
                     open_file.open_uri("/tmp/inner socket", "%9", "letee-open://" + quote(str(path)))
+                self.assertEqual(expr("nvim_get_current_win()"), target_win)
+                self.assertEqual(json.loads(expr("json_encode(nvim_list_tabpages())")), tabs)
                 self.assertEqual(expr("line('.')"), "3")
                 self.assertEqual(json.loads(expr("json_encode(getline(1))")), "unsaved target text")
                 self.assertEqual(expr("&modified"), "1")
                 self.assertFalse((Path(directory) / "INJECTED").exists())
-                # Neovim must refuse a switch that would wipe unsaved text.
-                expr("setbufvar(bufnr('%'), '&bufhidden', 'wipe')")
-                calls.clear()
-                other = Path(directory) / "other.txt"
-                with patch.object(open_file.subprocess, "run", side_effect=run), \
-                        self.assertRaises(subprocess.CalledProcessError):
-                    open_file.open_uri("/tmp/inner socket", "%9", "letee-open://" + quote(str(other)))
-                self.assertEqual(json.loads(expr("json_encode(expand('%:p'))")), str(path))
-                self.assertEqual(json.loads(expr("json_encode(getline(1))")), "unsaved target text")
+                # A hidden target should gain a tab without reloading the buffer.
+                expr("execute('tabclose!')")
+                self.assertEqual(expr(f"bufloaded({target})"), "1")
+                self.assertEqual(expr(f"empty(win_findbuf({target}))"), "1")
+                with patch.object(open_file.subprocess, "run", side_effect=run):
+                    open_file.open_uri("/tmp/inner socket", "%9", "letee-open://" + quote(str(path)))
+                self.assertEqual(expr("tabpagenr('$')"), "2")
+                self.assertEqual(expr("bufnr('%')"), target)
                 self.assertEqual(expr("&modified"), "1")
-                self.assertFalse(any("select-pane" in call for call in calls))
+                self.assertEqual(expr("getline(1)"), "unsaved target text")
+
+                # Opening a third file must leave the modified wipe buffer visible.
+                expr("setbufvar(bufnr('%'), '&bufhidden', 'wipe')")
+                other = Path(directory) / "other.txt"
+                with patch.object(open_file.subprocess, "run", side_effect=run):
+                    open_file.open_uri("/tmp/inner socket", "%9", "letee-open://" + quote(str(other)))
+                self.assertEqual(json.loads(expr("json_encode(expand('%:p'))")), str(other))
+                self.assertEqual(expr("tabpagenr('$')"), "3")
+                self.assertEqual(expr(f"len(win_findbuf({target}))"), "1")
+                self.assertEqual(expr(f"getbufvar({target}, '&modified')"), "1")
+                self.assertEqual(expr(f"getbufline({target}, 1)[0]"), "unsaved target text")
+                self.assertEqual(expr(f"getbufline({old}, 1)[0]"), "unsaved scratch text")
+                self.assertEqual(calls[-1][-3:], ["select-pane", "-t", "%2"])
             finally:
                 process.terminate()
                 process.wait(timeout=5)
@@ -220,8 +242,6 @@ class OpenFileTest(unittest.TestCase):
         literal = expression.split("json_decode('", 1)[1].rsplit("'))", 1)[0].replace("''", "'")
         self.assertEqual(json.loads(literal), [path, 42])
         self.assertNotIn(path, expression)
-        self.assertIn("nvim_win_set_buf", expression)
-        self.assertNotIn("nvim_command", expression)
         self.assertEqual(calls[-1][3], "select-pane")
 
     def test_registered_executable_does_not_depend_on_tmux_server_path(self):

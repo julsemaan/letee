@@ -40,7 +40,7 @@ Ctrl-click an OSC 8 link such as `letee-open:///home/me/project/file%20name.py?l
 
 The updated `julsemaan/nvim-profile` registers each editor automatically. Restart existing Neovims after installing it. Other profiles must register `v:servername` in the pane-local option `@letee_nvim_socket` on the exact server and pane from `$TMUX` and `$TMUX_PANE`, and clear their own registration on exit. Register the absolute `v:progpath` in `@letee_nvim_executable` too, so the tmux server does not need Neovim on PATH. Older socket-only registrations require `nvim` on the server's PATH.
 
-Letee checks only the clicked pane's window. Exactly one registered Neovim must respond. Stale registrations are ignored; zero or multiple live editors produce an error without changing focus. Opening preserves unsaved buffers and focuses the editor pane only after successful RPC. Lines past EOF select the last line.
+Letee checks only the clicked pane's window. Exactly one registered Neovim must respond. Stale registrations are ignored; zero or multiple live editors produce an error without changing focus. If the file is already visible in a Neovim tab, Letee focuses the window showing it. Otherwise, it opens the file in a new tab, reusing any hidden buffer without losing unsaved edits. Letee focuses the editor pane only after a successful RPC. Lines past EOF select the last line; links without a line leave the cursor in place when reusing a window.
 
 For manual use, supply the actual source pane and absolute inner socket:
 
