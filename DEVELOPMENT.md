@@ -38,6 +38,25 @@ To smoke-test locally, use a container, never the host:
 docker run --rm -v "$PWD:/src:ro" debian:stable-slim sh -c 'apt-get update -qq && apt-get install -yqq curl ca-certificates >/dev/null && sh /src/install.sh && ~/.local/bin/letee version && sh /src/install.sh --uninstall'
 ```
 
+## Vendored tmux
+
+We bundle tmux `next-3.9`, build `20261212-264e7494`, from [tmux-builds preview](https://github.com/tmux/tmux-builds/releases/tag/preview). The four platform archives and `LICENSES.tar.gz` are committed under `release-assets/` so builds do not depend on the rolling upstream release. `make fetch-tmux` verifies their pinned hashes and stages them locally into the ignored `letee/_vendor/tmux/`. Missing or invalid archives fail without downloads or changes to source archives.
+
+To update manually, replace all five archives, update the build and SHA-256 pins in `tools/fetch_tmux.py`, adjust the `.gitignore` allowlist, and update the tmux build text in `.github/workflows/build-publish.yaml` together. Remove the previous platform archives from Git. Keep the release attachment paths unchanged.
+
+Validate with:
+
+```sh
+sha256sum release-assets/*20261212* release-assets/LICENSES.tar.gz
+make fetch-tmux
+make test
+make lint
+make coverage
+uv run python -m ruff check tools/fetch_tmux.py
+```
+
+Use the new build identifier in the checksum command after an update. Run `make build-check` in CI or an isolated build container. Its binary version check invokes tmux without an explicit socket, so do not run it unchanged on the host. The wheel and sdist must contain the extracted bundle, not the raw archives.
+
 ## Vendored tmux-resurrect
 
 `letee/_vendor/tmux_resurrect/` is a copy of [tmux-resurrect](https://github.com/tmux-plugins/tmux-resurrect) at the commit in its `PROVENANCE` file, plus the patches listed there. Re-apply those patches after every update. It holds only `scripts/`, `strategies/`, `save_command_strategies/` and `LICENSE.md`; letee runs the scripts by path and never loads `resurrect.tmux`. To update it, check out the new commit in a scratch directory, replace those four entries with `cp -a` so the executable bits survive, update `PROVENANCE`, and run `make test build-check`. `tools/check_dist.py` fails if a script is missing or loses its executable bit in the wheel or sdist.
