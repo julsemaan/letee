@@ -924,8 +924,7 @@ def focus_sidebar(region: str = "sessions") -> int:
 
 
 def right_pane(*, entries: list[parking.Entry] | None = None) -> str | None:
-    rows = tmux.out("list-panes", "-s", "-t", tmux.SESSION, "-F", parking.FORMAT, check=False)
-    return parking.snapshot(rows.splitlines(), entries if entries is not None else [])
+    return parking.snapshot(parking.rows(), entries if entries is not None else [])
 
 
 def _require_right_pane() -> str:

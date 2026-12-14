@@ -14,6 +14,19 @@ class ParkingTests(unittest.TestCase):
         rows[1] = rows[1].replace('cockpit', 'park')
         self.assertIsNone(parking.snapshot(rows, entries))
 
+    def test_rows_filters_floating_panes(self):
+        self.out.return_value = 'a\nb\n'
+        self.assertEqual(parking.rows(), ['a', 'b'])
+        args = self.out.call_args.args
+        self.assertEqual(args[args.index('-f') + 1], '#{!=:#{pane_floating_flag},1}')
+
+    def test_cockpit_stays_valid_while_popup_is_open(self):
+        # next-3.9 lists the Find popup as a floating pane; tmux drops it when -f is passed.
+        rows = [f'cockpit\t1\t%1\t%2\t%{n}\t55\t0\t\t\t\t\t0\t80\t24\t.' for n in (1, 2, 9)]
+        self.out.side_effect = lambda *args, **_: '\n'.join(rows[:2] if '-f' in args else rows)
+        self.assertEqual(cockpit.right_pane(), '%2')
+        cockpit.require_cockpit()
+
     def test_lru_reserves_foreground_and_groups_aliases(self):
         entries = [parking.Entry(f'%{n}', 'a' * 32, f'ssh:{host}:s', key, n, '123')
                    for n, (host, key) in enumerate([('a', 'x'), ('b', 'y'), ('alias', 'x'), ('c', 'z')])]

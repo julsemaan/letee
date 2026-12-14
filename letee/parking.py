@@ -52,6 +52,12 @@ def snapshot(rows, entries: list[Entry]) -> str | None:
     return right if left != right and {left, right} == members else None
 
 
+def rows() -> list[str]:
+    # tmux next-3.9 shows popups as floating panes in the cockpit window.
+    return tmux.out('list-panes', '-s', '-t', tmux.SESSION, '-f', '#{!=:#{pane_floating_flag},1}',
+                    '-F', FORMAT, check=False).splitlines()
+
+
 def key(master: str) -> str:
     if not master:
         return ''
@@ -66,8 +72,7 @@ def candidate(target: Target) -> bool:
     if not target.host or not (master := sessions.warm_master(target.host)):
         return False
     entries = []
-    rows = tmux.out('list-panes', '-s', '-t', tmux.SESSION, '-F', FORMAT, check=False)
-    return bool(snapshot(rows.splitlines(), entries)) and any(
+    return bool(snapshot(rows(), entries)) and any(
         e.target == target.format() and e.key == key(master) for e in entries
     )
 
@@ -98,7 +103,7 @@ def evict(entry: Entry) -> None:
 
 def invalidate(target: Target | None = None) -> None:
     entries = []
-    right = snapshot(tmux.out('list-panes', '-s', '-t', tmux.SESSION, '-F', FORMAT, check=False).splitlines(), entries)
+    right = snapshot(rows(), entries)
     for entry in entries:
         if target is not None and entry.target != target.format():
             continue
@@ -112,8 +117,7 @@ def invalidate(target: Target | None = None) -> None:
 def reconcile(incoming: str = '') -> None:
     """Apply a changed host list or cache policy without interrupting the foreground."""
     entries = []
-    rows = tmux.out('list-panes', '-s', '-t', tmux.SESSION, '-F', FORMAT, check=False)
-    right = snapshot(rows.splitlines(), entries)
+    right = snapshot(rows(), entries)
     if not right or not entries:
         return
     hosts = set(config.load_hosts()) if config.load_persistent_ssh() else set()
