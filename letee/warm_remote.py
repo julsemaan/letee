@@ -253,6 +253,7 @@ def _publish(msg: dict, term: _Terminal, visit: _Visit, client: _Client) -> bool
             or not re.fullmatch('[a-f0-9]{64}', token)):
         return False
     fd = _owner(client)
+    owned = False
     try:
         _check_directory(directory)
         info = socket.lstat()
@@ -268,9 +269,10 @@ def _publish(msg: dict, term: _Terminal, visit: _Visit, client: _Client) -> bool
                 return False
             _atomic(metadata, {'socketPath': str(socket), 'token': token})
             visit.owner, visit.socket, visit.token = fd, socket, token
+            owned = True
             return term.visit is visit
     finally:
-        if visit.owner != fd:
+        if not owned:
             os.close(fd)
 
 
