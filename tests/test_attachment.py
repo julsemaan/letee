@@ -367,6 +367,37 @@ raise SystemExit(attachment.run(Target('ssh', 'work', 'dev'), ['unused']))
             with warm_relay._slot('/master'):
                 pass
 
+    def test_one_shot_survives_client_hooks_but_verified_relay_fails_closed(self):
+        from letee import broker, warm_relay
+        env = dict(LETEE_ATTACHMENT_ID='f' * 32, LETEE_LAUNCH_ID='a' * 32,
+                   LETEE_SCOPE='test', LETEE_MASTER='/master')
+        with (patch.dict(os.environ, env), patch.object(warm_relay, '_root', return_value=Path(self.config_dir)),
+              patch.object(warm_relay, '_attached', return_value=True),
+              patch.object(warm_relay.config, 'load_ssh_image_paste', return_value=False),
+              patch.object(broker, 'request', return_value={'ok': True}), patch.object(termios, 'tcflush')):
+            with patch.object(broker, 'lease', side_effect=OSError):
+                relay = warm_relay.Relay(Target('ssh', 'work', 'dev'))
+                try:
+                    relay.update(select.select([relay.results], [], [], 2)[0])
+                    self.assertTrue(relay.writing)
+                    self.assertFalse(relay._apply({'op': 'detach'}))
+                    self.assertFalse(relay._apply({'op': 'attach'}))
+                    self.assertEqual(relay.state, 'active')
+                finally:
+                    relay.close()
+            with patch.object(broker, 'lease'):
+                relay = warm_relay.Relay(Target('ssh', 'work', 'dev'))
+                try:
+                    relay.update(select.select([relay.results], [], [], 2)[0])
+                    self.assertTrue(relay.verified)
+                    self.assertTrue(relay._apply({'op': 'detach'}))
+                    relay.requests.put(None)  # Helper goes away while detached.
+                    relay.update(select.select([relay.results], [], [], 2)[0])
+                    self.assertFalse(relay._apply({'op': 'attach'}))
+                    self.assertEqual(relay.state, 'failed')
+                finally:
+                    relay.close()
+
     def test_detach_before_verification_cannot_publish_and_reattach_reverifies(self):
         import threading
         from letee import broker, warm_relay

@@ -219,6 +219,8 @@ class Relay:
             return False
         op = message.pop('op', '')
         launch = message.pop('launch', '')
+        if op in ('detach', 'attach') and self.state == 'active' and not self.verified:
+            return False  # One-shot fallback: client hooks never gate it.
         if op == 'disable':
             self.disabled = True
             if self.paste:
