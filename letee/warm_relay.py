@@ -118,7 +118,9 @@ class Relay:
             data = hidden + data[len(prefix):]
         for n in range(1, len(prefix)):
             if data.endswith(prefix[:n]):
-                self.output_tail, self.output_hidden = data[-n:], not self.writing
+                # Extending a hidden tail keeps it hidden; a new escape takes the current state.
+                extends = tail and n == len(data) and self.output_hidden
+                self.output_tail, self.output_hidden = data[-n:], extends or not self.writing
                 data = data[:-n]
                 break
         return data if self.writing else data.replace(prefix, hidden)

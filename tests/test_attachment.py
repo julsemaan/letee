@@ -347,6 +347,11 @@ raise SystemExit(attachment.run(Target('ssh', 'work', 'dev'), ['unused']))
         self.assertEqual(relay.output(b'\033]5'), b'')
         relay.state = 'active'
         self.assertEqual(relay.output(b'2;c;dGVzdA==\a'), b'\033]9999;c;dGVzdA==\a')
+        relay.state = 'park'
+        self.assertEqual(relay.output(b'\033]5'), b'')
+        relay.state = 'active'
+        self.assertEqual(relay.output(b'2'), b'')
+        self.assertEqual(relay.output(b';c;eA==\a'), b'\033]9999;c;eA==\a')
 
     def test_master_slots_shared_across_cockpits_without_starting_another_helper(self):
         from letee import broker, warm_relay
