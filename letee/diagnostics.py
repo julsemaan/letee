@@ -28,6 +28,9 @@ _QUEUE_LIMIT = 4096
 
 def _server_name() -> str:
     # Configuration validation can itself log. Do not import or validate it here.
+    # Relay processes do not run the CLI's named-server initialization.
+    if os.environ.get("LETEE_ATTACHMENT_ID") and os.environ.get("LETEE_COCKPIT"):
+        return os.environ["LETEE_COCKPIT"]
     config = sys.modules.get("letee.config")
     return getattr(config, "_CURRENT_SERVER", "default")
 

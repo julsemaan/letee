@@ -42,6 +42,14 @@ letee
 
 Run the same install command on each remote host you connect to. To upgrade, run the same commands again.
 
+To install the current contents of a remote branch:
+
+```sh
+curl -LsSf https://raw.githubusercontent.com/julsemaan/letee/main/install.sh | sh -s -- --branch tmux-preview-plus-image-paste
+```
+
+Run the normal install command without `--branch` to return to the latest release. Branch selection is not saved. `--branch` cannot be combined with `LETEE_VERSION` or `--uninstall`.
+
 To uninstall:
 
 ```sh
@@ -70,6 +78,12 @@ After a reboot or a crash of `letee.inner`, letee brings its sessions back with 
 
 1. Use your mouse and click "+ add" or use the keyboard equivalent:
   1. Press `C-s +`, type a session name, and press `Enter`. Letee searches every discovered session on the chosen host, including tracked sessions. Pressing `Enter` on a tracked match switches to it, an untracked match tracks and opens it, and a free name creates and tracks it.
+
+## Paste a clipboard image
+
+With the [clipboard integration](https://github.com/julsemaan/letee/blob/main/docs/configuration.md#remote-image-paste)
+installed, copy an image on your laptop and run `letee paste-image` in a local or
+remote Letee pane. It saves the image and prints its path. Pi and Docker are not required.
 
 ## Configure agent discovery
 

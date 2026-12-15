@@ -1,5 +1,6 @@
 import hashlib
 import io
+import json
 import os
 import tarfile
 import tempfile
@@ -68,7 +69,7 @@ class FetchTmuxArchiveTest(unittest.TestCase):
         )
 
 
-class FetchTmuxDownloadTest(unittest.TestCase):
+class FetchTmuxStagingTest(unittest.TestCase):
     def _tar(self, files, *, root=False):
         output = io.BytesIO()
         with tarfile.open(fileobj=output, mode="w:gz") as archive:
@@ -90,7 +91,13 @@ class FetchTmuxDownloadTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
                 fetch_tmux.verify_sha256(path, "0" * 64)
 
-    def test_fetch_stages_vendor_and_rebuilds_damaged_outputs(self):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.release_dir = self.root / "release-assets"
+        self.release_dir.mkdir()
+        self.vendor = self.root / "letee" / "_vendor" / "tmux"
         binaries = {
             "linux-x86_64": b"linux-x86_64 tmux",
             "linux-arm64": b"linux-arm64 tmux",
@@ -109,7 +116,7 @@ class FetchTmuxDownloadTest(unittest.TestCase):
                 f"{platform_name}/tmux",
             )
             artifacts.append(artifact)
-            payloads[artifact.url] = payload
+            payloads[artifact.filename] = payload
         license_payload = self._tar(
             {name: name.encode() for name in fetch_tmux.EXPECTED_LICENSES}, root=True
         )
@@ -119,55 +126,120 @@ class FetchTmuxDownloadTest(unittest.TestCase):
             hashlib.sha256(license_payload).hexdigest(),
         )
         artifacts.append(license_artifact)
-        payloads[license_artifact.url] = license_payload
+        payloads[license_artifact.filename] = license_payload
+        for filename, payload in payloads.items():
+            (self.release_dir / filename).write_bytes(payload)
+        self.binaries = binaries
+        self.artifacts = tuple(artifacts)
+        self.enterContext(patch.object(fetch_tmux, "ARTIFACTS", self.artifacts))
+        self.enterContext(patch("urllib.request.urlopen", side_effect=AssertionError("network forbidden")))
+        self.enterContext(patch("socket.socket", side_effect=AssertionError("network forbidden")))
 
-        def open_url(url, timeout):
-            self.assertEqual(timeout, 60)
-            return io.BytesIO(payloads[url])
+    def _snapshot(self, directory):
+        return {
+            path.relative_to(directory): (
+                path.readlink() if path.is_symlink() else path.read_bytes() if path.is_file() else None,
+                path.lstat().st_mode,
+                path.lstat().st_mtime_ns,
+            )
+            for path in directory.rglob("*")
+        }
 
-        with tempfile.TemporaryDirectory() as tempdir:
-            with (
-                patch.object(fetch_tmux, "urlopen", side_effect=open_url),
-                patch.object(fetch_tmux, "ARTIFACTS", tuple(artifacts)),
-            ):
-                fetch_tmux.fetch(Path(tempdir))
+    def test_fetch_stages_vendor_and_rebuilds_damaged_outputs(self):
+        sources = self._snapshot(self.release_dir)
+        fetch_tmux.fetch(self.root)
+        for platform_name, content in self.binaries.items():
+            binary = self.vendor / platform_name / "tmux"
+            self.assertEqual(binary.read_bytes(), content)
+            self.assertEqual(binary.stat().st_mode & 0o777, 0o755)
+        for name in fetch_tmux.EXPECTED_LICENSES:
+            notice = self.vendor / "licenses" / name
+            self.assertEqual(notice.read_bytes(), name.encode())
+            self.assertEqual(notice.stat().st_mode & 0o777, 0o644)
 
-            vendor = Path(tempdir) / "letee" / "_vendor" / "tmux"
-            self.assertEqual((vendor / "linux-x86_64/tmux").read_bytes(), binaries["linux-x86_64"])
-            self.assertEqual((vendor / "linux-arm64/tmux").read_bytes(), binaries["linux-arm64"])
-            self.assertEqual((vendor / "macos-x86_64/tmux").read_bytes(), binaries["macos-x86_64"])
-            self.assertEqual((vendor / "macos-arm64/tmux").read_bytes(), binaries["macos-arm64"])
-            self.assertEqual((vendor / "licenses/COPYING.tmux").read_bytes(), b"COPYING.tmux")
-            self.assertEqual((vendor / "linux-x86_64/tmux").stat().st_mode & 0o777, 0o755)
+        metadata = json.loads((self.vendor / fetch_tmux.PROVENANCE_FILENAME).read_text())
+        self.assertEqual(metadata["tmux_version"], fetch_tmux.TMUX_VERSION)
+        self.assertEqual(metadata["artifacts"], {
+            artifact.filename: {"url": artifact.url, "sha256": artifact.sha256}
+            for artifact in self.artifacts
+        })
+        staged = self._snapshot(self.vendor)
+        fetch_tmux.fetch(self.root)
+        self.assertEqual(self._snapshot(self.vendor), staged)
 
-            with (
-                patch.object(fetch_tmux, "urlopen", side_effect=AssertionError("complete set must not download")),
-                patch.object(fetch_tmux, "ARTIFACTS", tuple(artifacts)),
-            ):
-                fetch_tmux.fetch(Path(tempdir))
+        binary = self.vendor / "linux-x86_64/tmux"
+        binary.unlink()
+        fetch_tmux.fetch(self.root)
+        self.assertEqual(binary.read_bytes(), self.binaries["linux-x86_64"])
 
-            def rebuild_without_download():
-                with (
-                    patch.object(fetch_tmux, "urlopen", side_effect=AssertionError("damaged vendor must not download")),
-                    patch.object(fetch_tmux, "ARTIFACTS", tuple(artifacts)),
+        license_notice = self.vendor / "licenses/COPYING.tmux"
+        license_notice.unlink()
+        license_notice.mkdir()
+        fetch_tmux.fetch(self.root)
+        self.assertEqual(license_notice.read_bytes(), b"COPYING.tmux")
+
+        binary.write_bytes(b"damaged")
+        with patch.object(Path, "read_bytes", side_effect=OSError("unreadable")):
+            fetch_tmux.fetch(self.root)
+        self.assertEqual(binary.read_bytes(), self.binaries["linux-x86_64"])
+        self.assertEqual(self._snapshot(self.release_dir), sources)
+
+    def test_failed_bundle_replacement_rolls_back(self):
+        fetch_tmux.fetch(self.root)
+        (self.vendor / "linux-x86_64/tmux").write_bytes(b"damaged")
+        bundle = self._snapshot(self.vendor)
+        sources = self._snapshot(self.release_dir)
+        replace = os.replace
+
+        def fail_stage(source, destination):
+            if Path(source).name == "tmux" and Path(destination) == self.vendor:
+                raise OSError("replacement failed")
+            return replace(source, destination)
+
+        with patch.object(fetch_tmux.os, "replace", side_effect=fail_stage):
+            with self.assertRaisesRegex(OSError, "replacement failed"):
+                fetch_tmux.fetch(self.root)
+        self.assertEqual(self._snapshot(self.vendor), bundle)
+        self.assertEqual(self._snapshot(self.release_dir), sources)
+        self.assertEqual(list(self.vendor.parent.iterdir()), [self.vendor])
+
+    def test_invalid_sources_fail_without_changing_sources_or_staged_bundle(self):
+        for staged in (False, True):
+            if staged:
+                fetch_tmux.fetch(self.root)
+            for artifact in self.artifacts:
+                path = self.release_dir / artifact.filename
+                original = path.read_bytes()
+                for kind, message in (
+                    ("missing", "Missing archive"),
+                    ("corrupt", "SHA-256 mismatch"),
+                    ("directory", "must be a regular file"),
+                    ("symlink", "must not be a symlink"),
                 ):
-                    fetch_tmux.fetch(Path(tempdir))
-
-            binary = vendor / "linux-x86_64/tmux"
-            binary.unlink()
-            rebuild_without_download()
-            self.assertEqual(binary.read_bytes(), binaries["linux-x86_64"])
-
-            license_notice = vendor / "licenses/COPYING.tmux"
-            license_notice.unlink()
-            license_notice.mkdir()
-            rebuild_without_download()
-            self.assertEqual(license_notice.read_bytes(), b"COPYING.tmux")
-
-            binary.write_bytes(b"damaged")
-            with patch.object(Path, "read_bytes", side_effect=OSError("unreadable")):
-                rebuild_without_download()
-            self.assertEqual(binary.read_bytes(), binaries["linux-x86_64"])
+                    with self.subTest(staged=staged, archive=path.name, kind=kind):
+                        path.unlink()
+                        if kind == "corrupt":
+                            path.write_bytes(b"corrupt archive")
+                        elif kind == "directory":
+                            path.mkdir()
+                        elif kind == "symlink":
+                            path.symlink_to(self.release_dir / self.artifacts[0].filename)
+                        sources = self._snapshot(self.release_dir)
+                        bundle = self._snapshot(self.vendor)
+                        with (
+                            patch.object(fetch_tmux, "extract_archive") as extract,
+                            self.assertRaisesRegex(ValueError, message),
+                        ):
+                            fetch_tmux.fetch(self.root)
+                        extract.assert_not_called()
+                        self.assertEqual(self._snapshot(self.release_dir), sources)
+                        self.assertEqual(self._snapshot(self.vendor), bundle)
+                        self.assertEqual(self.vendor.exists(), staged)
+                        if kind == "directory":
+                            path.rmdir()
+                        elif kind != "missing":
+                            path.unlink()
+                        path.write_bytes(original)
 
 
 if __name__ == "__main__":

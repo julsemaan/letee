@@ -9,7 +9,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
-from . import cockpit, config, diagnostics, sessions
+from . import cockpit, config, diagnostics, errors, parking, sessions
 from .names import PaneTarget, Target, validate_session_name
 
 
@@ -28,7 +28,8 @@ class Effect:
     recovery_revision: str = field(default="", compare=False)
     navigation_current: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
     agent_id: str = ""
-    attach_command: str | None = None
+    attach_command: str | Callable[[], str] | None = None
+    destination: dict[str, str] | None = None
     favorite_move: tuple[Target, Target] | None = None
     previous_favorites: tuple[Target, ...] | None = None
     launch_id: str | None = field(default=None, compare=False)
@@ -85,6 +86,8 @@ def _advance(state: dict, invalidated: Target | None = None, explicit: Target | 
             state["invalidated"].remove(explicit.format())
     config.save_operations(state)
     original.update(state)
+    if invalidated and invalidated.host:
+        parking.invalidate(invalidated)
 
 
 def is_current(result: EffectResult) -> bool:
@@ -161,6 +164,9 @@ def perform(effect: Effect, favorites: tuple[Target, ...] = (), *, raise_errors:
         recovery = needs_remote_recovery(effect)
         inline_remote = (recovery and not effect.automatic and isinstance(effect.target, Target)
                          and effect.kind in ("switch", "add_switch"))
+        if (recovery and not effect.automatic and isinstance(effect.target, PaneTarget)
+                and parking.candidate(effect.target.target)):
+            recovery = False
         if recovery and not inline_remote:
             target = effect.target.target if isinstance(effect.target, PaneTarget) else effect.target
             validate_session_name(target.session)
@@ -285,7 +291,9 @@ def _perform_unlocked(
             if legacy_attach:
                 command = sessions.attach_command(target, attach_only=True)
             elif inline_remote:
-                command = sessions.attach_command(target, attach_only=True, require_ready=True)
+                def prepare():
+                    return sessions.attach_command(target, attach_only=True, require_ready=True)
+                command = prepare if sessions.warm_master(target.host) else prepare()
             elif effect.automatic or effect.recovery_launch is not None:
                 if not remote_exists and effect.kind != "create":
                     sessions.ensure_created(target)
@@ -294,11 +302,18 @@ def _perform_unlocked(
             if effect.automatic and cockpit.current_target() != target:
                 return result(stale=True)
             _advance(state, explicit=None if effect.automatic else target)
+            options = {}
+            if effect.destination:
+                options["destination"] = effect.destination
+            if target.host and (effect.automatic or effect.kind == "create" or legacy_attach) and sessions.warm_master(target.host):
+                options["reuse"] = False
             if isinstance(effect.target, PaneTarget):
+                if target.host and not effect.destination:
+                    options["destination"] = cockpit.destination_fields(effect.target)
                 cockpit.switch(target, command if command is not None else lambda: sessions.pane_attach_command(effect.target),
-                               effect.agent_id or effect.message, launch_id=state["launch"])
+                               effect.agent_id or effect.message, launch_id=state["launch"], **options)
             else:
-                cockpit.switch(target, command if command is not None else lambda: sessions.attach_command(target), launch_id=state["launch"])
+                cockpit.switch(target, command if command is not None else lambda: sessions.attach_command(target), launch_id=state["launch"], **options)
         elif effect.kind == "ensure_created" and isinstance(target, Target):
             if not remote_exists:
                 sessions.ensure_created(target)
@@ -378,19 +393,29 @@ def _perform_unlocked(
 
 def navigate(
     target: Target | PaneTarget | None = None, *, slot: int | None = None,
-    attach_command: str | None = None, agent_id: str = "",
+    attach_command: str | Callable[[], str] | None = None, agent_id: str = "",
     session_id: str = "", socket_path: str = "", window_id: str = "",
     blocking: bool = True, cancelled: Callable[[], bool] | None = None,
 ) -> None:
     with config.sessions_lock(blocking=blocking) as acquired:
         if not acquired:
-            raise SystemExit("Session operations are busy; try again")
+            raise errors.TransientError("Session operations are busy")
+        destination = None
+        session = target.target if isinstance(target, PaneTarget) else target
         if session_id:
             pane = target if isinstance(target, PaneTarget) else None
-            sessions.validate_destination(
-                pane.target if pane else target, session_id, socket_path,
-                window_id=pane.window_id if pane else window_id, pane_id=pane.pane_id if pane else "",
-            )
+            destination = dict(session_id=session_id, socket_path=socket_path,
+                               window_id=pane.window_id if pane else window_id, pane_id=pane.pane_id if pane else "")
+            if attach_command is not None and parking.candidate(session):
+                # The relay checks these IDs before releasing input. If it dies before
+                # commit, the cold fallback still needs a live membership check.
+                prepared = attach_command
+                def checked_command():
+                    sessions.validate_destination(session, **destination)
+                    return prepared() if callable(prepared) else prepared
+                attach_command = checked_command
+            else:
+                sessions.validate_destination(session, **destination)
         if cancelled is not None and cancelled():
             return
         if slot is not None:
@@ -400,14 +425,16 @@ def navigate(
             target = favorites[slot - 1]
         cockpit.require_cockpit()
         effect = Effect("switch_pane" if isinstance(target, PaneTarget) else "switch", target,
-                        attach_command=attach_command, agent_id=agent_id)
+                        attach_command=attach_command, agent_id=agent_id, destination=destination if session and session.host else None)
         favorites, state = tuple(config.load_sessions()), _state()
         if cancelled is not None and cancelled():
             return
         if not needs_remote_recovery(effect):
-            _perform_unlocked(effect, favorites, state, raise_errors=True)
+            with errors.committing():
+                _perform_unlocked(effect, favorites, state, raise_errors=True)
             return
-    _report(perform(effect, raise_errors=True))
+    with errors.committing():
+        _report(perform(effect, raise_errors=True))
 
 
 def create_and_switch(target: Target) -> None:
@@ -439,6 +466,11 @@ def rename(target: Target, name: str) -> None:
 def synchronize_target() -> Target | None:
     with config.sessions_lock():
         return cockpit.current_target(repair=True)
+
+
+def reconcile_cache() -> None:
+    with config.sessions_lock():
+        parking.reconcile()
 
 
 def sample_target(*, synchronize: bool = False, cached_target: Target | None = None):

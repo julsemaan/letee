@@ -11,7 +11,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from tests import disable_session_restore, use_bare_inner_tmux
-from letee import config, cockpit, operations
+from letee import config, cockpit, errors, operations
 from letee.names import PaneTarget, Target
 
 
@@ -292,6 +292,19 @@ class OperationsTest(unittest.TestCase):
                 call()
                 switch.assert_called_once()
                 self.assertIn("letee: Remote restore failed: boom", stderr.getvalue())
+
+    def test_navigate_reports_busy_lock_as_transient(self):
+        with config.sessions_lock(), patch.object(cockpit, "switch") as switch:
+            with self.assertRaisesRegex(errors.TransientError, "busy"):
+                operations.navigate(self.work, blocking=False)
+        switch.assert_not_called()
+
+    def test_transient_failure_after_publication_is_final(self):
+        with patch.object(cockpit, "require_cockpit"), \
+             patch.object(cockpit, "switch", side_effect=errors.TransientError("switch timed out")):
+            with self.assertRaisesRegex(SystemExit, "switch timed out") as raised:
+                operations.navigate(self.work, attach_command="attach")
+        self.assertNotIsInstance(raised.exception, errors.TransientError)
 
     def test_pane_switch_requires_remote_recovery(self):
         pane = PaneTarget(Target("ssh", "work", "dev"), "@1", "%2", "/tmp/test.sock")
@@ -766,8 +779,7 @@ with patch.object(cockpit, 'current_target', return_value=None), \\
 
         def prepare(target, **kwargs):
             self.assertEqual(target, renamed)
-            self.assertIn(("set-option", "-t", "letee", cockpit.STARTUP_LAUNCH_OPTION,
-                           operations.launch_identity()), calls)
+            self.assertIn(f"set-option -t letee {cockpit.STARTUP_LAUNCH_OPTION} {operations.launch_identity()}", calls[0][-1])
             raise failure
 
         with patch.object(cockpit, "current_target", return_value=self.work), \

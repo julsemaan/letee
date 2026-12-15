@@ -1741,6 +1741,7 @@ class AsyncStatusPoller(runtime.StatusPoller):
         self._refresh_started_at = 0.0
         self._synchronize_pending = True
         self._sample_revision = config.sessions_revision()
+        self._cache_revision = None
 
     def _poll_state(self) -> StatusPollState:
         return StatusPollState(
@@ -1777,6 +1778,10 @@ class AsyncStatusPoller(runtime.StatusPoller):
         synchronized = False
         try:
             self._apply_commands(commands)
+            revision = config.config_revision()
+            if revision != self._cache_revision:
+                operations.reconcile_cache()
+                self._cache_revision = revision
             launch_id, status, current_target, startup_deadline = operations.sample_target(
                 synchronize=synchronize, cached_target=state.current_target,
             )
@@ -1798,6 +1803,8 @@ class AsyncStatusPoller(runtime.StatusPoller):
             active_host = current_target.host if current_target and current_target.kind == "ssh" else None
             self._poller.tick(active_host)
             snapshot = self._poller.snapshot
+            if status.parked_bells:
+                snapshot = replace(snapshot, parked_bells=status.parked_bells)
             bell_target = status.bell_target
             stored_agent = status.current_agent
             pane_active = status.pane_active

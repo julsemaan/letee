@@ -452,9 +452,13 @@ class FinderUITest(unittest.TestCase):
                 self.assertFalse(opened)
                 self.assertIn(0, window.timeouts)
 
-    def test_contended_commit_allows_cancellation_and_retry_after_unlock(self):
+    def fast_retries(self):
+        return patch.object(config, "load_timing", return_value=config.Timing(
+            retry_initial_delay=0.01, retry_max_delay=0.01))
+
+    def test_contended_commit_retries_until_unlock(self):
         row = finder_ui.Finder(self.workspace).rows[0]
-        window = FakeWindow([-1] * 20 + ["\x03"])
+        window = FakeWindow([-1] * 5000 + ["\x03"])
         popup = finder_ui._Popup(window, self.workspace)
         results, errors = [], []
 
@@ -466,31 +470,72 @@ class FinderUITest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(os.environ, LETEE_CONFIG_DIR=directory), \
+                self.fast_retries(), \
                 patch.object(finder_ui.sessions, "existing_attach_command", return_value="prepared"), \
                 patch.object(finder_ui.sessions, "validate_destination") as validate, \
                 patch.object(cockpit, "require_cockpit"), \
                 patch.object(cockpit, "switch") as switch, \
                 patch.object(finder_ui, "_Popup", return_value=popup):
-            commit = finder_ui._prepare_destination(row, lambda: self.workspace)
             popup.opening = row.key
-            popup.results.put((commit, None))
+            popup.results.put((finder_ui._prepare_destination(row, lambda: self.workspace), None))
             worker = Thread(target=run)
             try:
                 with config.sessions_lock():
                     worker.start()
-                    worker.join(1)
-                    self.assertFalse(worker.is_alive(), "Finder waited for the sessions lock")
-                    self.assertEqual(errors, [])
-                    self.assertEqual(results, [False])
-                    self.assertIn("busy", popup.error)
-                    self.assertIn("try again", popup.error)
+                    deadline = time.monotonic() + 1
+                    while "busy" not in popup.retrying and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                    time.sleep(0.05)
+                    self.assertIn("busy", popup.retrying)
+                    self.assertEqual(popup.error, "")
+                    self.assertTrue(worker.is_alive())
                     validate.assert_not_called()
                     switch.assert_not_called()
-                commit()
+                worker.join(2)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(errors, [])
+                self.assertEqual(results, [True])
                 validate.assert_called_once()
                 switch.assert_called_once()
+                self.assertTrue(any("retrying: Session operations are busy" in frame_text(frame)
+                                    for frame in window.frames))
             finally:
                 worker.join(2)
+
+    def test_transient_preparation_failure_is_retried(self):
+        attempts, opened = [], []
+
+        def prepare(row):
+            attempts.append(row)
+            if len(attempts) == 1:
+                raise finder_ui.TransientError("connection lost")
+            return lambda cancelled: opened.append(row)
+
+        window = FakeWindow(["\n"] + [-1] * 1000)
+        with self.fast_retries():
+            self.assertTrue(finder_ui.run(window, self.workspace, prepare_open=prepare))
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(len(opened), 1)
+        self.assertFalse(any("Open failed" in frame_text(frame) for frame in window.frames))
+
+    def test_cancel_during_backoff_stops_retrying(self):
+        attempts = []
+        failed = Event()
+
+        def commit(cancelled):
+            attempts.append(True)
+            failed.set()
+            raise finder_ui.TransientError("busy")
+
+        def cancel_after_failure():
+            return "\x03" if failed.is_set() else -1
+
+        window = FakeWindow(["\n"] + [cancel_after_failure] * 1000)
+        timing = config.Timing(retry_initial_delay=0.2, retry_max_delay=0.2)
+        with patch.object(config, "load_timing", return_value=timing):
+            self.assertFalse(finder_ui.run(window, self.workspace, prepare_open=lambda row: commit))
+        time.sleep(0.4)
+        self.assertEqual(len(attempts), 1)
 
     def test_cancellation_during_live_validation_prevents_publication(self):
         started, release, finished = Event(), Event(), Event()

@@ -19,6 +19,7 @@ from letee import tui
 from tests import disable_session_restore, use_bare_inner_tmux
 import letee.sessions as sessions
 from letee.config import Timing
+from letee.errors import TransientError
 from letee.names import INNER_SERVER_SOCKET, PaneTarget, Target, WindowTarget
 from letee.sessions import attach_command, create, kill, kill_agent, pane_attach_command, rename, ssh_command
 
@@ -238,6 +239,53 @@ class SessionOperationsTest(unittest.TestCase):
                     "ssh -o ConnectTimeout=2 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o AddKeysToAgent=yes -o ControlMaster=no -o 'ControlPath=~/.ssh/letee-%C' -t dev 'tmux -L letee.inner -T clipboard new-session -A -s work'",
                 )
 
+    def test_warm_argv_execs_only_final_client_and_preserves_guards_and_socket(self):
+        target = Target("ssh", "work", "dev")
+        pane = PaneTarget(target, "@3", "%7", "/tmp/tmux 'socket", session_id="$4")
+        executable = "/my bundle/tmux"
+        for paste in (True, False):
+            with (self.subTest(paste=paste), patch.object(sessions, "load_ssh_image_paste", return_value=paste),
+                  patch.object(sessions, "remote_tmux", return_value=executable),
+                  patch.object(sessions, "load_session_restore", return_value=True),
+                  patch.object(sessions, "_run_inner", return_value="$4\t@3\t%7")):
+                for cold, selector in (
+                    (attach_command(target, overlay=True, require_ready=True), ["-L", INNER_SERVER_SOCKET]),
+                    (sessions.existing_pane_attach_command(pane, overlay=True), ["-S", pane.socket_path]),
+                ):
+                    argv = shlex.split(cold)
+                    with patch.object(sessions, "remote_letee_command", return_value="wrapped") as wrap:
+                        self.assertEqual(sessions.warm_argv(target, argv, "id"), [*argv[:-1], "wrapped"])
+                    name, identity, session, base, command, enabled = wrap.call_args.args
+                    self.assertEqual((name, identity, session, enabled), ("warm-attach", "id", "work", str(int(paste))))
+                    self.assertEqual(json.loads(base), [executable, *selector])
+                    self.assertIn(f'exec {shlex.join([executable, *selector])} -T clipboard', command)
+                    self.assertEqual(command.count("exec '/my bundle/tmux'"), 1)
+                    self.assertIn('PATH=\'/my bundle:\'"$PATH" exec ', command)
+                    self.assertIn("source-file", command)
+                    if selector[0] == "-L":
+                        self.assertIn("else exit 75", command)
+                        self.assertEqual("PI_PASTE_DIR=" in command, paste)
+                    else:
+                        self.assertIn("select-pane", command)
+
+    def test_warm_client_inherits_rendezvous_pid_after_probes(self):
+        target = Target("ssh", "work", "dev")
+        with tempfile.TemporaryDirectory(prefix="fake bundle '") as directory:
+            executable = Path(directory) / "fake-client"
+            executable.write_text('#!/bin/sh\ncase "$3" in show) echo 1;; -T) echo "$$";; esac\n')
+            executable.chmod(0o700)
+            with (patch.object(sessions, "remote_tmux", return_value=str(executable)),
+                  patch.object(sessions.resurrect, "remote_command", return_value="false"),
+                  patch.object(sessions, "load_session_restore", return_value=True)):
+                argv = shlex.split(attach_command(target, overlay=False, require_ready=True))
+            with patch.object(sessions, "remote_letee_command", return_value="wrapped") as wrap:
+                sessions.warm_argv(target, argv, "id")
+            command = wrap.call_args.args[4]
+            with subprocess.Popen(["/bin/sh", "-c", command], stdout=subprocess.PIPE, text=True) as proc:
+                output, _ = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(output.strip(), str(proc.pid))
+
     def test_attach_only_commands_never_create_local_or_remote_sessions(self):
         for kind, host in (("local", None), ("ssh", "dev")):
             for overlay in (False, True):
@@ -257,12 +305,12 @@ class SessionOperationsTest(unittest.TestCase):
         with patch("letee.sessions.load_tmux_config_overlay", return_value=False):
             self.assertEqual(
                 pane_attach_command(local),
-                "env -u TMUX tmux -S '/tmp/tmux socket' select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work",
+                "env -u TMUX tmux -S '/tmp/tmux socket' -T clipboard select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work",
             )
             with patch("letee.sessions.load_persistent_ssh", return_value=True):
                 self.assertEqual(
                     pane_attach_command(remote),
-                    "ssh -o ConnectTimeout=2 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o AddKeysToAgent=yes -o ControlMaster=no -o 'ControlPath=~/.ssh/letee-%C' -t dev 'tmux -S '\"'\"'/tmp/tmux socket'\"'\"' select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work'",
+                    "ssh -o ConnectTimeout=2 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o AddKeysToAgent=yes -o ControlMaster=no -o 'ControlPath=~/.ssh/letee-%C' -t dev 'tmux -S '\"'\"'/tmp/tmux socket'\"'\"' -T clipboard select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work'",
                 )
 
     def test_kill_agent_local_signals_foreground_group_not_pane_shell(self):
@@ -498,6 +546,21 @@ class SessionOperationsTest(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, r"^rename ssh:dev:work timed out$"):
                 rename(Target("ssh", "work", "dev"), "renamed")
 
+    def test_command_failures_are_transient_only_for_timeouts_and_ssh_connection_errors(self):
+        cases = (
+            (Target("local", "work"), subprocess.TimeoutExpired(["tmux"], 10), True),
+            (Target("ssh", "work", "dev"), subprocess.CalledProcessError(255, ["ssh"], stderr="Connection refused"), True),
+            (Target("ssh", "work", "dev"), subprocess.CalledProcessError(1, ["ssh"], stderr="no session"), False),
+            (Target("local", "work"), subprocess.CalledProcessError(255, ["tmux"], stderr="no server"), False),
+        )
+        for target, error, transient in cases:
+            with self.subTest(target=target, error=error), \
+                    patch("letee.sessions.subprocess.run", side_effect=error):
+                with self.assertRaises(SystemExit) as raised:
+                    sessions._run("probe", target, ("tmux",), timeout=1)
+                self.assertIs(isinstance(raised.exception, TransientError), transient)
+                self.assertIs(raised.exception.__cause__, error)
+
     def test_invalid_names_cannot_mutate_local_or_remote_sessions(self):
         for kind, host in (("local", None), ("ssh", "dev.example")):
             for name in ("", "work.one", "a:b", "a b", "a/b", "a\n", "a\x00", "café", "x" * 65):
@@ -700,7 +763,7 @@ class SessionDiagnosticsTest(unittest.TestCase):
                         self.subTest(error=type(failure).__name__),
                         patch("letee.diagnostics.get_diagnostics", return_value=logger),
                         patch.object(sessions, "ssh_command", return_value=("ssh",)),
-                        patch.object(Path, "read_text", side_effect=failure),
+                        patch.object(sessions, "OVERLAY_FILE", Mock(read_text=Mock(side_effect=failure))),
                         patch.object(sessions.subprocess, "run") as run,
                         self.assertRaises(type(failure)) as raised,
                     ):
@@ -761,7 +824,7 @@ class SessionDiagnosticsTest(unittest.TestCase):
         settings = [record for record in worker_records if record["event"] == "sessions.ssh_settings"]
         self.assertEqual(len(settings), 2)
         self.assertEqual({record.get("host") for record in settings}, {"dev", "prod"})
-        self.assertTrue(all(record["control_path"] == "disabled" for record in settings))
+        self.assertTrue(all(record["control_path"] == "managed" for record in settings))
 
     def test_target_context_and_keyword_api_exclude_socket_paths(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1308,7 +1371,7 @@ class SSHGroupingTest(unittest.TestCase):
 
 
 class SSHPreparationTest(unittest.TestCase):
-    def test_prepares_host_without_multiplexing_and_keeps_prompt_streams(self):
+    def test_prepares_host_with_managed_master_and_keeps_prompt_streams(self):
         with patch("letee.sessions.subprocess.run", return_value=Mock(returncode=0)) as run:
             self.assertTrue(sessions.prepare_host("dev"))
 
@@ -1317,11 +1380,17 @@ class SSHPreparationTest(unittest.TestCase):
         self.assertIn(("-o", "BatchMode=no"), list(zip(command, command[1:])))
         self.assertIn(("-o", "ConnectTimeout=2"), list(zip(command, command[1:])))
         self.assertEqual(command.count("ConnectTimeout=2"), 1)
-        self.assertIn(("-o", "ControlMaster=no"), list(zip(command, command[1:])))
-        self.assertIn(("-o", "ControlPath=none"), list(zip(command, command[1:])))
-        self.assertNotIn("ControlMaster=auto", command)
-        self.assertNotIn("ControlPath=~/.ssh/letee-%C", command)
+        self.assertIn("ControlMaster=auto", command)
+        self.assertIn("ControlPath=~/.ssh/letee-%C", command)
+        self.assertIn("ControlPersist=10m", command)
         self.assertEqual(run.call_args.kwargs, {"check": False, "timeout": 60})
+
+    def test_startup_respects_persistence_opt_out(self):
+        with (patch.object(sessions, "load_persistent_ssh", return_value=False),
+              patch.object(sessions.subprocess, "run", return_value=Mock(returncode=0)) as run):
+            self.assertTrue(sessions.prepare_host("dev"))
+            self.assertIn("ControlPath=none", run.call_args.args[0])
+            self.assertNotIn("ControlMaster=auto", run.call_args.args[0])
 
     def test_preparation_returns_failure_for_ssh_failure(self):
         with patch("letee.sessions.subprocess.run", return_value=Mock(returncode=255)):
@@ -1354,6 +1423,7 @@ class SSHPreparationTest(unittest.TestCase):
         for call in run_mock.call_args_list:
             command = call.args[0]
             self.assertIn(("-o", "BatchMode=yes"), list(zip(command, command[1:])))
+            self.assertIn("ControlMaster=auto", command)
             self.assertEqual(call.kwargs["check"], False)
             self.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
             self.assertEqual(call.kwargs["stdout"], subprocess.DEVNULL)
@@ -1373,7 +1443,7 @@ class TmuxOverlayTest(unittest.TestCase):
             )
             self.assertEqual(
                 pane_attach_command(PaneTarget(Target("local", "work"), "@3", "%7", "/tmp/tmux socket")),
-                f"env -u TMUX tmux -S '/tmp/tmux socket' source-file {source} \\; select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work",
+                f"env -u TMUX tmux -S '/tmp/tmux socket' -T clipboard source-file {source} \\; select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work",
             )
             with patch("letee.sessions.subprocess.run") as run:
                 create(Target("local", "work"))
@@ -1402,11 +1472,11 @@ class TmuxOverlayTest(unittest.TestCase):
             )
             self.assertEqual(
                 pane_attach_command(local),
-                "env -u TMUX tmux -S '/tmp/tmux socket' select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work",
+                "env -u TMUX tmux -S '/tmp/tmux socket' -T clipboard select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work",
             )
             self.assertEqual(
                 pane_attach_command(remote),
-                "ssh -o ConnectTimeout=2 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o AddKeysToAgent=yes -o ControlMaster=no -o 'ControlPath=~/.ssh/letee-%C' -t dev 'tmux -S '\"'\"'/tmp/tmux socket'\"'\"' select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work'",
+                "ssh -o ConnectTimeout=2 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o AddKeysToAgent=yes -o ControlMaster=no -o 'ControlPath=~/.ssh/letee-%C' -t dev 'tmux -S '\"'\"'/tmp/tmux socket'\"'\"' -T clipboard select-window -t work:@3 \\; select-pane -t %7 \\; attach-session -t work'",
             )
             create(Target("local", "work"))
             create(Target("ssh", "work", "dev"))
@@ -1446,7 +1516,8 @@ class TmuxOverlayTest(unittest.TestCase):
                 "dev", sessions._SSH_INSTALL_OVERLAY,
             ),
         )
-        self.assertEqual(install.kwargs["input"], sessions.OVERLAY_FILE.read_text())
+        self.assertEqual(install.kwargs["input"], sessions._remote_overlay_contents())
+        self.assertIn('python3 "$HOME/.config/letee/open_file.py"', install.kwargs["input"])
         self.assertTrue(create_call.args[0][-1].startswith("tmux -L letee.inner new-session -d -s work && { tmux -L letee.inner source-file ~/.config/letee/tmux-overlay.conf; "))
         self.assertTrue(create_call.args[0][-1].endswith("letee_overlay_rc=$?; printf 'LETEE_DIAG overlay %s\\n' \"$letee_overlay_rc\"; true; }"))
         self.assertTrue(shlex.split(attach)[-1].endswith(
@@ -1517,6 +1588,17 @@ class TmuxOverlayTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             installed = root / ".config/letee/tmux-overlay.conf"
             self.assertEqual(installed.read_text(), overlay)
+            opener = installed.with_name("open_file.py")
+            self.assertEqual(opener.read_text(), sessions.OPEN_FILE_FILE.read_text())
+            self.assertEqual(opener.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(installed.parent.glob(".open_file.py.*")), [])
+            # Runs without importing letee or relying on a remotely installed version.
+            result = subprocess.run(
+                [sys.executable, "-I", str(opener), "--socket", "relative", "--pane", "%1", "letee-open:///tmp/a"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("socket must be absolute", result.stderr)
             self.assertEqual(installed.stat().st_mode & 0o777, 0o600)
             self.assertEqual(installed.parent.stat().st_mode & 0o777, 0o700)
             self.assertEqual(list(installed.parent.glob(".tmux-overlay.conf.*")), [])
@@ -1727,8 +1809,11 @@ class TmuxOverlayFileTest(unittest.TestCase):
 
     def test_styles_on_the_terminal_background_keep_the_terminal_foreground(self):
         # A fixed light foreground on the terminal background is unreadable on light themes.
-        for option in ("popup-style", "menu-style"):
-            self.assertIn(f'set -g {option} "fg=default,bg=default"', self.overlay)
+        self.assertIn('set -g menu-style "fg=default,bg=default"', self.overlay)
+
+    def test_overlay_sets_no_popup_options(self):
+        # tmux next-3.9 removed the global popup options; the Find popup styles itself.
+        self.assertNotRegex(self.overlay, r"(?m)^\s*set\s+-\S+\s+popup-")
 
     def test_shipped_overlay_does_not_assign_status_left(self):
         for line in self.commands:
@@ -1740,7 +1825,20 @@ class TmuxOverlayFileTest(unittest.TestCase):
     def test_shipped_overlay_scopes_all_set_commands(self):
         for line in self.commands:
             if line.strip().startswith("set "):
-                self.assertRegex(line.strip(), r"^set -(g|s|ag|gF) \S+ .+$")
+                self.assertRegex(line.strip(), r"^set -(g|s|ag|gF|su? -t =) \S+( .+)?$")
+
+    def test_file_clicks_are_inner_only_quoted_and_other_events_are_forwarded(self):
+        feature = self.overlay.split('# File links belong to the inner server,', 1)[1]
+        self.assertIn('#{&&:#{>=:#{version},3.4},#{m:*/letee.inner,#{socket_path}}}', feature)
+        self.assertIn("bind -n C-MouseDown1Pane", feature)
+        self.assertIn("#{m:letee-open:///*,#{mouse_hyperlink}}", feature)
+        for field in ("socket_path", "mouse_pane", "mouse_hyperlink"):
+            self.assertIn("#{q:" + field + "}", feature)
+        self.assertEqual(feature.count("} { send-keys -M }"), 3)
+        self.assertIn("set -s -t = '@letee_open_file_click_#{client_pid}' 1", feature)
+        for key in ("C-MouseUp1Pane", "MouseUp1Pane"):
+            self.assertIn(f"bind -n {key} if-shell -F -t = '#{{E:##{{@letee_open_file_click_#{{client_pid}}#}}}}'", feature)
+        self.assertEqual(feature.count("set -su -t = '@letee_open_file_click_#{client_pid}'"), 2)
 
     def test_package_ships_the_overlay_file(self):
         pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"

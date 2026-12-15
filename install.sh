@@ -2,13 +2,14 @@
 # Install letee without pip or a system Python.
 #
 #   curl -LsSf https://raw.githubusercontent.com/julsemaan/letee/main/install.sh | sh
+#   sh install.sh --branch tmux-preview-plus-image-paste
 #   curl -LsSf https://raw.githubusercontent.com/julsemaan/letee/main/install.sh | sh -s -- --uninstall
 #
 # A pinned uv is downloaded to a temp dir, used once to install letee, a
 # uv-managed Python and agent-status into LETEE_HOME, then deleted.
 #
 # Environment:
-#   LETEE_VERSION  install this letee version instead of the latest
+#   LETEE_VERSION  pin a published version (cannot combine with --branch)
 #   LETEE_BIN_DIR  where to link letee and agent-status (default ~/.local/bin)
 #   LETEE_NO_MODIFY_PATH=1  don't add LETEE_BIN_DIR to PATH in your shell config
 
@@ -65,8 +66,8 @@ install() {
 	trap 'rm -rf "$tmp"' EXIT
 
 	say "downloading uv $UV_VERSION"
-	curl -LsSf "https://astral.sh/uv/$UV_VERSION/install.sh" |
-		env UV_UNMANAGED_INSTALL="$tmp/uv" sh >/dev/null
+	curl -LsSf "https://astral.sh/uv/$UV_VERSION/install.sh" -o "$tmp/install-uv.sh"
+	env UV_UNMANAGED_INSTALL="$tmp/uv" sh "$tmp/install-uv.sh" >/dev/null
 
 	export UV_TOOL_DIR="$LETEE_HOME/tools"
 	export UV_PYTHON_INSTALL_DIR="$LETEE_HOME/python"
@@ -77,11 +78,27 @@ install() {
 	export UV_NO_CONFIG=1
 	export UV_PYTHON_INSTALL_BIN=0
 
-	say "installing letee${LETEE_VERSION:+ $LETEE_VERSION}"
-	"$tmp/uv/uv" tool install --upgrade --managed-python \
+	package="letee${LETEE_VERSION:+==$LETEE_VERSION}"
+	if [ -n "$branch" ]; then
+		say "preparing branch $branch"
+		encoded_branch="$("$tmp/uv/uv" run --no-project --managed-python \
+			--python "$PYTHON_VERSION" python -c \
+			'import sys; from urllib.parse import quote; print(quote(sys.argv[1], safe=""))' "$branch")"
+		curl -LsSf "https://github.com/julsemaan/letee/archive/refs/heads/$encoded_branch.tar.gz" \
+			-o "$tmp/source.tar.gz"
+		mkdir "$tmp/source"
+		tar -xzf "$tmp/source.tar.gz" -C "$tmp/source" --strip-components=1
+		"$tmp/uv/uv" run --no-project --managed-python \
+			--python "$PYTHON_VERSION" python "$tmp/source/tools/fetch_tmux.py"
+		package="$tmp/source"
+	fi
+
+	say "installing $package"
+	# Recreate even at the same version, including when returning to PyPI.
+	"$tmp/uv/uv" tool install --upgrade --force --managed-python \
 		--python "$PYTHON_VERSION" \
 		--with-executables-from agent-status \
-		"letee${LETEE_VERSION:+==$LETEE_VERSION}"
+		"$package"
 	say "to make your coding agents visible in letee, run: letee agents install"
 
 	case ":$PATH:" in
@@ -96,14 +113,44 @@ install() {
 }
 
 main() {
-	case "${1:-}" in
-	"") install ;;
-	--uninstall) uninstall ;;
-	*)
-		say "unknown argument: $1" >&2
+	branch=
+	remove=
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+		--branch)
+			if [ -n "$branch" ] || [ "$#" -lt 2 ] || [ -z "$2" ]; then
+				say "--branch requires one nonempty branch name" >&2
+				exit 2
+			fi
+			case "$2" in
+			-*) say "invalid branch name: $2" >&2; exit 2 ;;
+			esac
+			branch=$2
+			shift 2
+			;;
+		--uninstall)
+			if [ -n "$remove" ]; then
+				say "duplicate --uninstall" >&2
+				exit 2
+			fi
+			remove=1
+			shift
+			;;
+		*)
+			say "unknown argument: $1" >&2
+			exit 2
+			;;
+		esac
+	done
+	if [ -n "$branch" ] && { [ -n "${LETEE_VERSION:-}" ] || [ -n "$remove" ]; }; then
+		say "--branch cannot be combined with LETEE_VERSION or --uninstall" >&2
 		exit 2
-		;;
-	esac
+	fi
+	if [ -n "$remove" ]; then
+		uninstall
+	else
+		install
+	fi
 }
 
 main "$@"

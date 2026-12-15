@@ -116,6 +116,7 @@ class SourceSnapshot:
 class SessionSnapshot:
     local: SourceSnapshot
     remotes: dict[str, SourceSnapshot | None]
+    parked_bells: frozenset[Target] = frozenset()
 
     @property
     def sessions(self) -> tuple[Target, ...]:
@@ -138,6 +139,7 @@ class SessionSnapshot:
     @property
     def bells(self) -> frozenset[Target]:
         return self.local.bells.union(
+            self.parked_bells,
             *(snapshot.bells for snapshot in self.remotes.values() if snapshot and snapshot.available)
         )
 

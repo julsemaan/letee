@@ -22,6 +22,10 @@ from tests import disable_session_restore
 
 def setUpModule():
     disable_session_restore()
+    for name, value in (("_attach_features", "clipboard"), ("load_ssh_image_paste", False)):
+        patcher = patch.object(sessions, name, return_value=value)
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
 
 
 LOCAL_TMUX = "/opt/letee/bundle/tmux"
@@ -56,7 +60,7 @@ class TmuxPathCommandTest(unittest.TestCase):
                     redirect_stdout(io.StringIO()) as stdout:
                 self.assertEqual(main(["tmux-path"]), 0)
             which.assert_called_once_with(executable)
-            self.assertEqual(stdout.getvalue(), f"LETEE_TMUX={expected}\n")
+            self.assertEqual(stdout.getvalue(), f"LETEE_WARM=1\nLETEE_TMUX={expected}\n")
 
 
 class TmuxCommandTest(unittest.TestCase):
@@ -178,6 +182,29 @@ class RemoteTmuxTest(unittest.TestCase):
         self.assertEqual(command[-2:], ("dev", sessions._REMOTE_TMUX_PATH))
         self.assertIn("BatchMode=yes", command)
         self.assertEqual(json.loads(config.remote_tmux_cache_path().read_text()), {"dev": REMOTE_TMUX})
+
+    def test_warm_master_requires_capability_and_caches_only_successful_resolution(self):
+        with patch.object(sessions.subprocess, "run", side_effect=[
+            OSError(), Mock(stdout="controlpath relative\n"), Mock(stdout="controlpath /ssh/managed\n"),
+        ]) as run:
+            for marker in ("", "LETEE_WARM=2\n", "LETEE_WARM=1\n"):
+                sessions.forget_remote_tmux()
+                result = ssh_result(f"{marker}LETEE_TMUX={REMOTE_TMUX}\n")
+                with patch.object(sessions.subprocess, "Popen", side_effect=result):
+                    self.assertEqual(sessions.remote_tmux("dev"), REMOTE_TMUX)
+                self.assertEqual(sessions.cached_remote_tmux("dev"), REMOTE_TMUX)
+                if marker != "LETEE_WARM=1\n":
+                    self.assertEqual(sessions.warm_master("dev"), "")
+            for name in ("load_persistent_ssh", "load_remote_session_cache_size", "load_remote_session_cache_size_per_host"):
+                with patch.object(sessions, name, return_value=0):
+                    self.assertEqual(sessions.warm_master("dev"), "")
+            run.assert_not_called()
+            self.assertEqual(sessions.warm_master("dev"), "")
+            self.assertEqual(sessions.warm_master("dev"), "")
+            self.assertEqual(sessions.warm_master("dev"), "/ssh/managed")
+            self.assertEqual(sessions.warm_master("dev"), "/ssh/managed")
+            self.assertEqual(run.call_count, 3)
+            self.assertEqual(run.call_args.args[0], sessions.ssh_command("-G", "dev", persistent_ssh=True))
 
     def test_miss_honors_caller_timeouts(self):
         with patch("letee.sessions.subprocess.Popen", side_effect=ssh_result(f"LETEE_TMUX={REMOTE_TMUX}\n")) as run:

@@ -9,7 +9,7 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from . import cockpit, diagnostics, tmux
 from .discovery import DiscoveryPoller, SessionSnapshot
@@ -140,6 +140,8 @@ class StatusPoller:
             active_host = current_target.host if current_target and current_target.kind == "ssh" else None
             self._poller.tick(active_host)
             snapshot = self._poller.snapshot
+            if status.parked_bells:
+                snapshot = replace(snapshot, parked_bells=status.parked_bells)
             bell_target = status.bell_target
             stored_agent = status.current_agent
             pane_active = status.pane_active

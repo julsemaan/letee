@@ -6,7 +6,7 @@
 
 The cockpit and the inner sessions use letee's bundled tmux, so remote hosts need letee installed. If a host lacks it, its sessions show `letee missing` with the install command, and they connect once letee is installed. Inside letee sessions, `tmux` resolves to the bundled binary. Platforms without a bundle use tmux from PATH.
 
-The outer server owns the layout only:
+The outer server manages the layout and keeps recently visited remote terminals in detached windows:
 
 - the left pane runs the letee sidebar and is 40 columns wide by default
 - the right pane attaches to the selected local or remote tmux session
@@ -22,9 +22,33 @@ The compact strip shows session numbers, including numbers beyond 9, and agents 
 
 `C-s h` and the top `»` button, or `>>` in ASCII mode, expand and focus the right pane. `C-s s` and `C-s a` expand and focus Sessions or Agents. Management actions expand before showing controls, menus, or prompts. Focus alone does not expand the strip, and returning to the right pane does not collapse it. Session shortcuts, alert jumps, and agent cycling preserve compact mode.
 
+## Returning to a remote session
+
+Letee shows the parked screen first. It holds keystrokes until the remote confirms that the same tmux client is still in the requested session and any requested window or pane is selected. If verification fails or you switch again, letee discards that input. Image paste starts separately and may take another moment.
+
+Parked terminals stay attached, receive output and can ring the sidebar bell. They use memory and SSH channels, and their terminal size can affect other clients of the same session. The image-paste bridge stops when you leave. Detaching also stops it, and reattaching checks the client again.
+
+After 10 minutes idle or when the [cache limits](configuration.md#remote-session-cache) are reached, letee closes parked clients without killing their inner sessions. Quitting closes all of this cockpit's clients. Healthy SSH masters can outlive the cockpit and be reused on the next start.
+
 ## Inner tmux servers
 
 Managed local and remote sessions run on a dedicated tmux server named `letee.inner` on each host. Named outer cockpits on the same host share those inner sessions. The ordinary tmux default server is outside letee's scope. Sessions there keep running but are not discovered or changed.
+
+## Open file links in Neovim
+
+Ctrl-click an OSC 8 link such as `letee-open:///home/me/project/file%20name.py?line=12` inside an inner session. The path is absolute on that session's host, percent-encoded as UTF-8. `line` is optional and must be positive. Links cannot select a host, socket, pane, or editor. Ordinary web links and other mouse events pass through unchanged. This requires the tmux overlay, tmux 3.4 or newer, and a terminal that forwards Ctrl-click mouse events.
+
+The updated `julsemaan/nvim-profile` registers each editor automatically. Restart existing Neovims after installing it. Other profiles must register `v:servername` in the pane-local option `@letee_nvim_socket` on the exact server and pane from `$TMUX` and `$TMUX_PANE`, and clear their own registration on exit. Register the absolute `v:progpath` in `@letee_nvim_executable` too, so the tmux server does not need Neovim on PATH. Older socket-only registrations require `nvim` on the server's PATH.
+
+Letee checks only the clicked pane's window. Exactly one registered Neovim must respond. Stale registrations are ignored; zero or multiple live editors produce an error without changing focus. If the file is already visible in a Neovim tab, Letee focuses the window showing it. Otherwise, it opens the file in a new tab, reusing any hidden buffer without losing unsaved edits. Letee focuses the editor pane only after a successful RPC. Lines past EOF select the last line; links without a line leave the cursor in place when reusing a window.
+
+For manual use, supply the actual source pane and absolute inner socket:
+
+```sh
+letee open-file --socket /tmp/tmux-1000/letee.inner --pane %3 'letee-open:///home/me/project/main.py?line=12'
+```
+
+Remote attachments deploy the opener beside the overlay at `~/.config/letee/open_file.py`, including attachments to existing sessions. Remote hosts need Python 3.11 or newer and the updated Neovim registration. Deploy matching Letee versions locally and remotely, then reattach to refresh the overlay and helper. Start fresh Pi sandboxes after installing the profile's mount-aware file-link extension.
 
 ## Restore after a restart
 

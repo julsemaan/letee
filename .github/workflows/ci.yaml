@@ -105,6 +105,8 @@ jobs:
           rm ~/.local/bin/letee
       - name: Upgrade
         run: sh install.sh
+      - name: Published to branch, changed same-version branch, and back
+        run: python3 tools/check_installer.py
       - name: Uninstall
         run: |
           sh install.sh --uninstall
