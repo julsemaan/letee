@@ -239,7 +239,7 @@ class FinderWorkerTest(unittest.TestCase):
                 patch.object(finder_ui, "_Popup", return_value=popup), \
                 patch.object(tmux, "out", return_value="Agents") as read, \
                 patch.object(tmux, "tmux") as save:
-            self.assertEqual(finder_ui.main(), 0)
+            self.assertEqual(finder_ui.main(), 130)
             self.assertEqual(popup.finder.scope, "Agents")
             self.assertEqual(read.call_count, 2)
             for option in ("@letee_finder_scope", "@letee_finder_filters"):
@@ -255,17 +255,26 @@ class FinderWorkerTest(unittest.TestCase):
     def test_worker_uses_only_snapshot_reader_and_always_closes_it(self):
         workspace = sample_workspace()
         reader = Mock(current=workspace)
-        with patch.object(finder_ui.runtime, "WorkspaceReader", return_value=reader), \
-                patch.object(finder_ui.locale, "setlocale"), \
-                patch.object(finder_ui.curses, "wrapper", return_value=False) as wrapper:
-            self.assertEqual(finder_ui.main(), 0)
-            wrapper.assert_called_once()
-            self.assertIs(wrapper.call_args.args[0], finder_ui.run)
-            self.assertEqual(wrapper.call_args.args[1], workspace)
-            self.assertEqual(wrapper.call_args.kwargs["read_workspace"], reader.read)
-            reader.close.assert_called_once()
+        for selected, status in ((True, 0), (False, 130)):
+            reader.reset_mock()
+            with self.subTest(selected=selected), \
+                    patch.object(finder_ui.runtime, "WorkspaceReader", return_value=reader), \
+                    patch.object(finder_ui.locale, "setlocale"), \
+                    patch.object(finder_ui.curses, "wrapper", return_value=selected) as wrapper:
+                self.assertEqual(finder_ui.main(), status)
+                wrapper.assert_called_once()
+                self.assertIs(wrapper.call_args.args[0], finder_ui.run)
+                self.assertEqual(wrapper.call_args.args[1], workspace)
+                self.assertEqual(wrapper.call_args.kwargs["read_workspace"], reader.read)
+                reader.close.assert_called_once()
         with patch.object(finder_ui.runtime, "WorkspaceReader", return_value=reader), \
                 patch.object(finder_ui.locale, "setlocale"), \
                 patch.object(finder_ui.curses, "wrapper", side_effect=KeyboardInterrupt):
-            self.assertEqual(finder_ui.main(), 0)
+            self.assertEqual(finder_ui.main(), 130)
             self.assertEqual(reader.close.call_count, 2)
+        with patch.object(finder_ui.runtime, "WorkspaceReader", return_value=reader), \
+                patch.object(finder_ui.locale, "setlocale"), \
+                patch.object(finder_ui.curses, "wrapper", side_effect=RuntimeError("failed")):
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                finder_ui.main()
+            self.assertEqual(reader.close.call_count, 3)

@@ -862,7 +862,7 @@ def expand_sidebar(*, focus_right: bool = False) -> None:
 
 
 def find_work() -> int:
-    """Open Find without changing the sidebar layout or underlying pane focus."""
+    """Preserve layout and focus on opening/cancellation; focus the terminal on selection."""
     if not _valid():
         raise SystemExit(NO_COCKPIT)
     # Expand before display-popup for tmux 3.3; avoid strftime percent markers.
@@ -871,10 +871,14 @@ def find_work() -> int:
         "#{?#{e|>:#{client_width},125},100,#{e|/:#{e|*:#{client_width},80},100}} "
         "#{?#{e|>:#{client_height},37},30,#{e|/:#{e|*:#{client_height},80},100}}",
     ).split()
-    return tmux.tmux(
+    status = tmux.tmux(
         "display-popup", "-E", "-T", " Find ", *FIND_POPUP_STYLE, "-w", width, "-h", height, "-x", "C", "-y", "C",
-        _letee_command("finder"), timeout=None,
+        _letee_command("finder"), check=False, timeout=None,
     ).returncode
+    if status == 0:
+        # Modal popups block pane selection; cache promotion may replace the pane.
+        tmux.tmux("select-pane", "-t", _require_right_pane())
+    return 0 if status == 130 else status
 
 
 @diagnostics.operation("cockpit.toggle_sidebar")
