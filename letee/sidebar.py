@@ -1780,8 +1780,8 @@ class AsyncStatusPoller(runtime.StatusPoller):
             self._apply_commands(commands)
             revision = config.config_revision()
             if revision != self._cache_revision:
-                self._cache_revision = revision
                 operations.reconcile_cache()
+                self._cache_revision = revision
             launch_id, status, current_target, startup_deadline = operations.sample_target(
                 synchronize=synchronize, cached_target=state.current_target,
             )

@@ -121,6 +121,20 @@ class RevisionTargetSynchronizationTest(OperationTestCase):
              patch.object(sidebar.cockpit, "attachment_failed", return_value=False):
             self.assertEqual(poller._sample((), 0).current_target, target)
 
+    def test_failed_cache_reconciliation_retries_same_revision(self):
+        poller = sidebar.AsyncStatusPoller(unittest.mock.Mock(snapshot=snapshot()), None)
+        self.addCleanup(poller.close)
+        poller._synchronize_pending = False
+        with patch.object(sidebar.config, "config_revision", return_value="rev"), \
+             patch.object(sidebar.operations, "reconcile_cache", side_effect=[OSError("tmux"), None]) as reconcile, \
+             patch.object(sidebar.cockpit, "status_snapshot", return_value=sidebar.cockpit.StatusSnapshot(None, None, None, True)), \
+             patch.object(sidebar.cockpit, "startup_deadline", return_value=None), \
+             patch.object(sidebar.cockpit, "attachment_failed", return_value=False):
+            poller._sample((), 0)
+            poller._sample((), 0)
+            poller._sample((), 0)
+        self.assertEqual(reconcile.call_count, 2)
+
     def test_blocked_query_leaves_tick_available_while_holding_sessions_lock(self):
         old = Target("local", "old")
         entered, release = threading.Event(), threading.Event()
