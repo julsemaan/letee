@@ -437,6 +437,45 @@ raise SystemExit(attachment.run(Target('ssh', 'work', 'dev'), ['unused']))
             finally:
                 relay.close()
 
+    def test_resume_races_with_client_hooks(self):
+        from letee import broker, warm_relay
+        env = dict(LETEE_ATTACHMENT_ID='f' * 32, LETEE_LAUNCH_ID='a' * 32,
+                   LETEE_SCOPE='test', LETEE_MASTER='/master')
+        fields = dict(session_id='$2', pane_id='%9', socket_path='/sock', window_id='@4')
+        with (patch.dict(os.environ, env), patch.object(warm_relay, '_root', return_value=Path(self.config_dir)),
+              patch.object(warm_relay, '_attached', return_value=True) as attached,
+              patch.object(warm_relay.config, 'load_ssh_image_paste', return_value=False),
+              patch.object(broker, 'lease'), patch.object(broker, 'request', return_value={'ok': True}) as request,
+              patch.object(termios, 'tcflush')):
+            relay = warm_relay.Relay(Target('ssh', 'work', 'dev'))
+            try:
+                relay.update(select.select([relay.results], [], [], 2)[0])
+                self.assertTrue(relay.writing)
+                # Last client detaches between the promotion sample and resume.
+                self.assertTrue(relay._apply(dict(op='arm', launch='b' * 32)))
+                self.assertTrue(relay._apply(dict(op='detach')))
+                self.assertTrue(relay._apply(dict(op='resume', launch='b' * 32, **fields)))
+                self.assertEqual(relay.state, 'detach')
+                self.assertTrue(relay._apply(dict(op='attach')))
+                relay.update(select.select([relay.results], [], [], 2)[0])
+                self.assertTrue(relay.writing)
+                self.assertTrue(fields.items() <= request.call_args.args[3].items())
+                # A client attaches while armed: its hook is rejected, resume verifies.
+                self.assertTrue(relay._apply(dict(op='arm', launch='c' * 32)))
+                self.assertFalse(relay._apply(dict(op='attach')))
+                self.assertTrue(relay._apply(dict(op='resume', launch='c' * 32, **fields)))
+                self.assertEqual(relay.state, 'checking')
+                relay.update(select.select([relay.results], [], [], 2)[0])
+                self.assertTrue(relay.writing)
+                # No client when resume arrives: stay detached until attach.
+                attached.return_value = False
+                self.assertTrue(relay._apply(dict(op='arm', launch='d' * 32)))
+                self.assertTrue(relay._apply(dict(op='resume', launch='d' * 32, **fields)))
+                self.assertEqual(relay.state, 'detach')
+                self.assertTrue(relay._apply(dict(op='attach')))
+            finally:
+                relay.close()
+
     def test_warm_relay_buffers_only_current_launch_and_drops_failed_input(self):
         from letee import warm_relay
         import uuid

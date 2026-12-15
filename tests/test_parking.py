@@ -22,7 +22,7 @@ class ParkingTests(unittest.TestCase):
 
     def test_promotion_ignores_floating_popup_when_finding_right_pane(self):
         # With Find open, next-3.9 resolves {right} to the floating popup.
-        self.out.side_effect = ['%3\t999\t0\tlaunch\t1', '%3']
+        self.out.side_effect = ['%3\t999\t0\tlaunch', '%3']
         with patch.object(parking.tmux, 'tmux'), self.assertRaises(SystemExit):
             self.exchange([self.a, self.b], '%2', Target('ssh', 'b', 'h'))
         verify, recover = (c.args for c in self.out.call_args_list)
@@ -56,7 +56,7 @@ class ParkingTests(unittest.TestCase):
         return parking.exchange(entries, right, target, target.host, launch, lambda slot: 'markers', fields, reuse=True)
 
     def test_remote_local_remote_uses_disposable_slot_then_restores_physical_pane(self):
-        self.out.side_effect = ['%4', '%4\t0\t1\told\t1', '%2\t123\t0\tlaunch\t1']
+        self.out.side_effect = ['%4', '%4\t0\t1\told', '%2\t123\t0\tlaunch']
         self.assertEqual(self.exchange([self.a], '%2', Target('local', 'work')), ('%4', False))
         self.assertEqual(self.exchange([self.a], '%4', Target('ssh', 'a', 'h')), ('%2', True))
         new_window = self.out.call_args_list[0].args
@@ -68,7 +68,7 @@ class ParkingTests(unittest.TestCase):
                          [(self.a.attachment, op) for op in ('park', 'arm', 'resume')])
 
     def test_direct_swap_and_exact_selection_after_commit(self):
-        self.out.side_effect = ['%3\t124\t0\tone\t1', '%2\t123\t0\ttwo\t1']
+        self.out.side_effect = ['%3\t124\t0\tone', '%2\t123\t0\ttwo']
         entries = [self.a, self.b]
         self.assertEqual(self.exchange(entries, '%2', Target('ssh', 'b', 'h'), 'one'), ('%3', True))
         fields = dict(window_id='@2', pane_id='%9', session_id='$1', socket_path='/sock')
@@ -79,11 +79,11 @@ class ParkingTests(unittest.TestCase):
             self.assertNotIn('kill-pane', call.args[-1])
         self.assertEqual([c.args[1] for c in self.control.call_args_list], ['arm', 'park', 'resume'] * 2)
 
-    def test_same_target_and_detached_commit(self):
-        self.out.return_value = '%2\t123\t0\tlaunch\t0'
+    def test_same_target_resumes_regardless_of_clients(self):
+        self.out.return_value = '%2\t123\t0\tlaunch'
         self.assertEqual(self.exchange([self.a], '%2', Target('ssh', 'a', 'h')), ('%2', True))
         self.assertNotIn('swap-pane', self.out.call_args.args[-1])
-        self.control.assert_called_with(self.a.attachment, 'detach', launch='launch')
+        self.control.assert_called_with(self.a.attachment, 'resume', launch='launch')
 
     def test_unverified_outgoing_is_never_parked(self):
         self.control.return_value = False
@@ -91,7 +91,7 @@ class ParkingTests(unittest.TestCase):
         self.out.assert_not_called()
 
     def test_partial_swap_fails_closed_and_reconciles_actual_slot(self):
-        self.out.side_effect = ['%3\t999\t0\tlaunch\t1', '%3']
+        self.out.side_effect = ['%3\t999\t0\tlaunch', '%3']
         with patch.object(parking.tmux, 'tmux') as command, self.assertRaises(SystemExit):
             self.exchange([self.a, self.b], '%2', Target('ssh', 'b', 'h'))
         command.assert_called_once_with('set-option', '-t', 'letee', '@letee_right_pane', '%3', check=False)
@@ -116,7 +116,7 @@ class ParkingTests(unittest.TestCase):
               patch.object(cockpit.sessions, 'warm_master', return_value='/master'),
               patch.object(operations, '_state', return_value={'launch': '', 'invalidated': []}),
               patch.object(operations.config, 'save_operations') as save):
-            self.out.side_effect = lambda *args: '%2\t123\t0\t' + save.call_args.args[0]['launch'] + '\t1'
+            self.out.side_effect = lambda *args: '%2\t123\t0\t' + save.call_args.args[0]['launch']
             operations.navigate(pane, attach_command=lambda: self.fail('prepared cold command'),
                                 agent_id='agent', session_id='$2', socket_path='/sock')
             validate.assert_not_called()
@@ -148,7 +148,7 @@ class ParkingTests(unittest.TestCase):
         with (patch.object(cockpit, 'right_pane', side_effect=lookup),
               patch.object(cockpit.sessions, 'warm_master', return_value='/master'),
               patch.object(parking, 'control', return_value=True) as control,
-              patch.object(cockpit.tmux, 'out', return_value='%3\t123\t0\tlaunch\t1'),
+              patch.object(cockpit.tmux, 'out', return_value='%3\t123\t0\tlaunch'),
               patch.object(cockpit.tmux, 'tmux') as command):
             cockpit.switch(target, lambda: self.fail('cold preparation'), launch_id='launch')
         self.assertEqual([c.args[1] for c in control.call_args_list], ['arm', 'resume'])

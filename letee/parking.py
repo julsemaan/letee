@@ -212,7 +212,7 @@ def exchange(entries: list[Entry], right: str, target: Target, master: str, laun
     if hit:
         queue.extend([markers(slot), clear_bell(hit), f'select-pane -Z -t {slot}'])
     queue.append(f"list-panes -t {tmux.SESSION}:{tmux.WINDOW} -f '{RIGHT}' "
-                 "-F '#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{@letee_startup_launch}\t#{session_attached}'")
+                 "-F '#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{@letee_startup_launch}'")
     guard = f'#{{&&:#{{==:#{{window_name}},cockpit}},#{{==:#{{@letee_right_pane}},{right}}}}}'
     if outgoing:
         guard = f'#{{&&:{guard},#{{==:#{{pane_pid}},{outgoing.pid}}}}}'
@@ -222,15 +222,14 @@ def exchange(entries: list[Entry], right: str, target: Target, master: str, laun
         queue = [f"if-shell -F -t {slot} '{valid}' {{ {' ; '.join(queue)} }}"]
     try:
         result = tmux.out('if-shell', '-F', '-t', right, guard, ' ; '.join(queue))
-        result, _, clients = result.rpartition('\t')
-        if result.split('\t')[0] != slot or not clients.isdecimal() or (hit and result != f'{slot}\t{hit.pid}\t0\t{launch}'):
+        if result.split('\t')[0] != slot or (hit and result != f'{slot}\t{hit.pid}\t0\t{launch}'):
             raise SystemExit('Cockpit changed during promotion')
         if outgoing:
             diagnostics.log('cache_parked', attachment_id=outgoing.attachment, target=outgoing.target)
         if hit:
             diagnostics.log('cache_promoted', attachment_id=hit.attachment, launch_id=launch, right_pane=slot)
-            op = 'resume' if int(clients) else 'detach'
-            if not control(hit.attachment, op, launch=launch, **destination):
+            # The relay decides attached vs detached in order with tmux hooks.
+            if not control(hit.attachment, 'resume', launch=launch, **destination):
                 raise SystemExit('Remote attachment is no longer available')
         return slot, bool(hit)
     except BaseException:

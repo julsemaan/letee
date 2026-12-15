@@ -260,8 +260,14 @@ class Relay:
                     return False
                 termios.tcflush(0, termios.TCIFLUSH)
                 self.launch = launch or uuid.uuid4().hex
-            elif self.state != 'armed' or launch != self.launch:
+            elif launch != self.launch or self.state not in ('armed', 'detach'):
                 return False
+            elif self.state == 'detach' or not _attached():
+                # The last client left after promotion; verify on attach.
+                self.destination = message
+                self._gate('detach')
+                diagnostics.log('attachment_control', operation=op, launch_id=self.launch)
+                return True
             self.state = 'checking'
             self._verify(self.destination if op != 'resume' else message)
         else:
