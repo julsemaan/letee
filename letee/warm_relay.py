@@ -100,6 +100,7 @@ class Relay:
         self.paste = None
         self.lease = None
         self.output_tail = b''
+        self.output_hidden = False
         self.destination = {}
         self.requests = queue.SimpleQueue()
         self.listener = socket.socket(socket.AF_UNIX)
@@ -121,17 +122,20 @@ class Relay:
     def output(self, data: bytes) -> bytes:
         # A hidden window still processes OSC 52. Give background clipboard
         # sequences an unknown OSC number, preserving the rest of the screen.
-        prefix = b'\x1b]52;'
-        data = self.output_tail + data
+        prefix, hidden = b'\x1b]52;', b'\x1b]9999;'
+        data, tail = self.output_tail + data, self.output_tail
         self.output_tail = b''
         if b'\x1b' not in data:
             return data
+        # A prefix split while hidden stays hidden after promotion.
+        if tail and self.output_hidden and data.startswith(prefix):
+            data = hidden + data[len(prefix):]
         for n in range(1, len(prefix)):
             if data.endswith(prefix[:n]):
-                self.output_tail = data[-n:]
+                self.output_tail, self.output_hidden = data[-n:], not self.writing
                 data = data[:-n]
                 break
-        return data if self.writing else data.replace(prefix, b'\x1b]9999;')
+        return data if self.writing else data.replace(prefix, hidden)
 
     def _request(self, launch, op, **fields):
         from . import broker
