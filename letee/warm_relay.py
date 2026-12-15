@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import queue
 import socket
-import subprocess
 import termios
 import threading
 import time
@@ -71,19 +70,6 @@ def control(attachment: str, op: str, **fields) -> bool:
             return client.recv(1) == b'1'
     except (OSError, TypeError, ValueError):
         return False
-
-
-def _attached() -> bool:
-    # An automatic reconnect can launch after the last client has detached.
-    if not os.environ.get('TMUX_PANE'):
-        return True
-    from .tmux import tmux_executable
-    result = subprocess.run(
-        [tmux_executable(), '-S', os.environ['TMUX'].rsplit(',', 2)[0],
-         'display-message', '-p', '-t', os.environ['TMUX_PANE'], '#{session_attached}'],
-        capture_output=True, text=True, timeout=1,
-    )
-    return result.returncode == 0 and result.stdout.strip().isdecimal() and int(result.stdout) > 0
 
 
 class Relay:
@@ -190,7 +176,7 @@ class Relay:
             return
         self.verified = True
         self.destination = {}
-        if self.state == 'cold' and not _attached():
+        if self.state == 'cold' and not clipboard.attached():
             self._gate('detach')
             return
         self.state = 'active'
@@ -264,7 +250,7 @@ class Relay:
                 self.launch = launch or uuid.uuid4().hex
             elif launch != self.launch or self.state not in ('armed', 'detach'):
                 return False
-            elif self.state == 'detach' or not _attached():
+            elif self.state == 'detach' or not clipboard.attached():
                 # The last client left after promotion; verify on attach.
                 self.destination = message
                 self._gate('detach')

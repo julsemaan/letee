@@ -7,6 +7,7 @@ from pathlib import Path
 import socket
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +25,9 @@ class ClipboardTest(unittest.TestCase):
             root_patch = patch.object(module, "paste_root", return_value=self.root)
             root_patch.start()
             self.addCleanup(root_patch.stop)
+        attached_patch = patch.object(clipboard, "attached", return_value=True)
+        attached_patch.start()
+        self.addCleanup(attached_patch.stop)
         self.env = patch.dict(os.environ, {"LETEE_CONFIG_DIR": str(self.root / "config")})
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -336,6 +340,43 @@ class ClipboardTest(unittest.TestCase):
             self.assertNotIn("ControlPath=~/.ssh/letee-%C", run.call_args.args[0])
             child.terminate.assert_called_once()
             child.wait.assert_called_once()
+
+    def test_connection_pauses_daemon_while_detached(self):
+        daemon = self.root / "daemon-cli.js"
+        daemon.touch()
+        first, second = unittest.mock.Mock(), unittest.mock.Mock()
+        first.poll.return_value = second.poll.return_value = None
+        children = iter([first, second])
+        starts = []
+        def start(daemon, local_socket, token):
+            starts.append((local_socket, token))
+            if len(starts) == 1:
+                sock = socket.socket(socket.AF_UNIX)
+                sock.bind(str(local_socket))
+                self.addCleanup(sock.close)
+            return next(children)
+        states = iter([False, True])
+        resumed = threading.Event()
+        def attached():
+            state = next(states, None)
+            if state is None:
+                resumed.set()
+                return True
+            return state
+        argv = ["ssh", "-t", "user@h", self.envelope()]
+        with (patch.object(config, "load_ssh_image_paste", return_value=True),
+              patch.object(config, "load_persistent_ssh", return_value=False),
+              patch.object(clipboard, "daemon_path", return_value=daemon),
+              patch.object(clipboard, "ATTACHED_POLL", 0.001),
+              patch.object(clipboard, "attached", side_effect=attached),
+              patch.object(clipboard, "_daemon", side_effect=start),
+              patch.object(clipboard, "_stop") as stop,
+              patch.object(clipboard.subprocess, "run", side_effect=self.remote_setup_result)):
+            with clipboard.connection(Target("ssh", "s", "user@h"), argv):
+                self.assertTrue(resumed.wait(5))
+                stop.assert_called_once_with(first)
+                self.assertEqual(starts[1], starts[0])
+            self.assertEqual(stop.call_args_list[-1], unittest.mock.call(second))
 
     def test_forward_setup_failure_releases_before_plain_fallback(self):
         daemon = self.root / "daemon-cli.js"

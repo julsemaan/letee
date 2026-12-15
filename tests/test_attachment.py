@@ -372,7 +372,7 @@ raise SystemExit(attachment.run(Target('ssh', 'work', 'dev'), ['unused']))
         env = dict(LETEE_ATTACHMENT_ID='f' * 32, LETEE_LAUNCH_ID='a' * 32,
                    LETEE_SCOPE='test', LETEE_MASTER='/master')
         with (patch.dict(os.environ, env), patch.object(warm_relay, '_root', return_value=Path(self.config_dir)),
-              patch.object(warm_relay, '_attached', return_value=True),
+              patch.object(clipboard, 'attached', return_value=True),
               patch.object(warm_relay.config, 'load_ssh_image_paste', return_value=False),
               patch.object(broker, 'request', return_value={'ok': True}), patch.object(termios, 'tcflush')):
             with patch.object(broker, 'lease', side_effect=OSError):
@@ -445,7 +445,7 @@ raise SystemExit(attachment.run(Target('ssh', 'work', 'dev'), ['unused']))
         env = dict(LETEE_ATTACHMENT_ID='f' * 32, LETEE_LAUNCH_ID='a' * 32,
                    LETEE_SCOPE='test', LETEE_MASTER='/master')
         with (patch.dict(os.environ, env), patch.object(warm_relay, '_root', return_value=Path(self.config_dir)),
-              patch.object(warm_relay, '_attached', return_value=False),
+              patch.object(clipboard, 'attached', return_value=False),
               patch.object(warm_relay.config, 'load_ssh_image_paste', return_value=True),
               patch.object(broker, 'lease'), patch.object(broker, 'request', return_value={'ok': True}) as request,
               patch.object(clipboard, 'Activation') as paste, patch.object(termios, 'tcflush')):
@@ -474,7 +474,7 @@ raise SystemExit(attachment.run(Target('ssh', 'work', 'dev'), ['unused']))
                    LETEE_SCOPE='test', LETEE_MASTER='/master')
         fields = dict(session_id='$2', pane_id='%9', socket_path='/sock', window_id='@4')
         with (patch.dict(os.environ, env), patch.object(warm_relay, '_root', return_value=Path(self.config_dir)),
-              patch.object(warm_relay, '_attached', return_value=True) as attached,
+              patch.object(clipboard, 'attached', return_value=True) as attached,
               patch.object(warm_relay.config, 'load_ssh_image_paste', return_value=False),
               patch.object(broker, 'lease'), patch.object(broker, 'request', return_value={'ok': True}) as request,
               patch.object(termios, 'tcflush')):

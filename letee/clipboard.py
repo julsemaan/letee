@@ -29,6 +29,7 @@ DIRECTORY_RE = re.compile(r"/tmp/letee-paste-[0-9]+/[a-f0-9]{32}")
 SOCKET_RE = re.compile(r"b-[a-f0-9]{16}\.sock")
 SETUP_TIMEOUT = 5
 STOP_TIMEOUT = 1
+ATTACHED_POLL = 1
 PASTE_MAX_BYTES = 20 * 1024 * 1024
 PASTE_TIMEOUT = 10
 PASTE_IMAGE_DIR = Path(f"/tmp/letee-paste-images-{os.getuid()}")
@@ -213,6 +214,19 @@ def _save_pasted_image(data: bytes, extension: str) -> Path:
     return path
 
 
+def attached() -> bool:
+    # An automatic reconnect can launch after the last client has detached.
+    if not os.environ.get('TMUX_PANE'):
+        return True
+    from .tmux import tmux_executable
+    result = subprocess.run(
+        [tmux_executable(), '-S', os.environ['TMUX'].rsplit(',', 2)[0],
+         'display-message', '-p', '-t', os.environ['TMUX_PANE'], '#{session_attached}'],
+        capture_output=True, text=True, timeout=1,
+    )
+    return result.returncode == 0 and result.stdout.strip().isdecimal() and int(result.stdout) > 0
+
+
 def _stop(child: subprocess.Popen) -> None:
     if child.poll() is None:
         child.terminate()
@@ -262,6 +276,28 @@ def _cancel_forward(argv: list[str]) -> None:
         except (OSError, subprocess.SubprocessError):
             cleanup.outcome = "failed"
             diagnostics.log("clipboard_forward_cleanup_failed")
+
+
+def _follow_attached(resources, current, daemon, local_socket, token):
+    # Detach hooks only reach warm relays; stop serving the clipboard while no client is attached.
+    done = threading.Event()
+    def watch():
+        paused = False
+        while not done.wait(ATTACHED_POLL):
+            try:
+                if attached() == paused:
+                    if paused:
+                        local_socket.unlink(missing_ok=True)
+                        current[0] = _daemon(daemon, local_socket, token)
+                    else:
+                        _stop(current[0])
+                    paused = not paused
+            except (OSError, subprocess.SubprocessError):
+                diagnostics.log('clipboard_attached_watch_failed')
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    resources.callback(thread.join)
+    resources.callback(done.set)
 
 
 def _daemon(daemon, local_socket, token):
@@ -394,7 +430,8 @@ def connection(target: Target, argv: list[str]):
                     token = secrets.token_hex(32)
                     with _defer_cancellation():
                         child = _daemon(daemon, local_socket, token)
-                        resources.callback(_stop, child)
+                        current = [child]
+                        resources.callback(lambda: _stop(current[0]))
                     deadline = time.monotonic() + SETUP_TIMEOUT
                 stage = "identity"
                 with diagnostics.operation("clipboard.identity"):
@@ -438,6 +475,7 @@ def connection(target: Target, argv: list[str]):
                     attachment_argv = [argv[0], "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no",
                                        "-R", forwarding,
                                        *argv[1:-1], f"{env} {command}"]
+                _follow_attached(resources, current, daemon, local_socket, token)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
                     reason = "timeout"
