@@ -497,10 +497,10 @@ def main() -> int:
     locale.setlocale(locale.LC_ALL, "")
     reader = runtime.WorkspaceReader()
     try:
-        curses.wrapper(run, reader.current, read_workspace=reader.read,
-                       prepare_open=lambda row: _prepare_destination(row, lambda: reader.current))
+        selected = curses.wrapper(run, reader.current, read_workspace=reader.read,
+                                  prepare_open=lambda row: _prepare_destination(row, lambda: reader.current))
+        return 0 if selected else 130
     except KeyboardInterrupt:
-        pass
+        return 130
     finally:
         reader.close()
-    return 0
