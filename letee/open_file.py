@@ -71,7 +71,7 @@ def open_uri(socket: str, pane: str, uri: str, *, tmux: str = "tmux") -> None:
         if not separator or not server or not re.fullmatch(r"%[0-9]+", candidate):
             continue
         try:
-            result = _run([executable, "--server", server, "--remote-expr", "1"], check=False)
+            result = _run([executable, "--server", server, "--headless", "--remote-expr", "1"], check=False)
         except (OSError, subprocess.TimeoutExpired):
             continue
         if result.returncode == 0 and result.stdout.strip() == "1":
@@ -83,7 +83,7 @@ def open_uri(socket: str, pane: str, uri: str, *, tmux: str = "tmux") -> None:
     # filename characters, including backslashes, newlines and Unicode.
     argument = json.dumps([path, line]).replace("'", "''")
     expression = f"luaeval('{_OPEN_LUA}', json_decode('{argument}'))"
-    result = _run([executable, "--server", server, "--remote-expr", expression])
+    result = _run([executable, "--server", server, "--headless", "--remote-expr", expression])
     if result.stdout.strip() != "1":
         raise ValueError("Neovim open-file RPC did not report success")
     _run([*command, "select-pane", "-t", editor_pane])
