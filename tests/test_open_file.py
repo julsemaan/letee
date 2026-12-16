@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import pty
 import shutil
 import subprocess
 import tempfile
@@ -143,7 +144,13 @@ class RealNvimTest(unittest.TestCase):
                 def run(argv, **kwargs):
                     calls.append(argv)
                     if argv[0] == "nvim":
-                        return real_run([binary, *argv[1:]], **kwargs)
+                        # RPC clients inherit a terminal in manual host commands.
+                        master, slave = pty.openpty()
+                        try:
+                            return real_run([binary, *argv[1:]], stdin=slave, **kwargs)
+                        finally:
+                            os.close(slave)
+                            os.close(master)
                     if "display-message" in argv:
                         output = "@4\n"
                     elif "list-panes" in argv:
@@ -243,6 +250,15 @@ class OpenFileTest(unittest.TestCase):
         self.assertEqual(json.loads(literal), [path, 42])
         self.assertNotIn(path, expression)
         self.assertEqual(calls[-1][3], "select-pane")
+
+    def test_probe_and_open_clients_are_headless(self):
+        calls, run = self.run_fake()
+        with patch.object(open_file.subprocess, "run", side_effect=run):
+            open_file.open_uri("/tmp/inner socket", "%9", "letee-open:///tmp/a")
+        clients = [call for call in calls if "--remote-expr" in call]
+        self.assertEqual(len(clients), 3)
+        for client in clients:
+            self.assertIn("--headless", client)
 
     def test_registered_executable_does_not_depend_on_tmux_server_path(self):
         executable = "/opt/editor with spaces/bin/nvim"
