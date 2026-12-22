@@ -171,11 +171,13 @@ class EnsureRestoredTest(ResurrectTestCase):
     def test_restore_passes_pane_contents_setting(self):
         self.save_exists()
         for pane_contents, value in ((True, "on"), (False, "off")):
-            with self.subTest(pane_contents=pane_contents):
+            with self.subTest(pane_contents=pane_contents), \
+                 patch("letee.resurrect.pane_log.prepare_restore") as prepare:
                 fake = FakeTmux(running=True, ready=False, never_overwrite="on")
                 self.run_with(fake, resurrect.ensure_restored, pane_contents)
                 script = next(call for call in fake.calls if "run-shell" in call)
                 self.assertEqual(script[5:10], ("set", "-g", "@resurrect-capture-pane-contents", value, ";"))
+                self.assertEqual(prepare.call_args_list, [unittest.mock.call(self.state)] if pane_contents else [])
 
     def test_restore_into_running_server_forces_never_overwrite(self):
         self.save_exists()
@@ -259,21 +261,48 @@ class SaveTest(ResurrectTestCase):
     def test_unchecked_server_runs_restore_check_first(self):
         self.save_exists()
         fake = FakeTmux(running=True)
-        self.assertEqual(self.run_with(fake, resurrect.save), "saved")
+        with patch("letee.resurrect.pane_log.save"):
+            self.assertEqual(self.run_with(fake, resurrect.save), "saved")
         self.assertEqual(fake.commands(), ["show", "show", "show", "show", "set", "script", "set", "set", "script"])
         self.assertIn("restore.sh", fake.calls[5][-1])
         self.assertIn("save.sh", fake.calls[-1][-1])
 
-    def test_save_passes_pane_contents_to_restore_check_and_save(self):
+    def test_save_script_never_captures_pane_contents(self):
         self.save_exists()
-        for pane_contents, value in ((True, "on"), (False, "off")):
-            with self.subTest(pane_contents=pane_contents):
+        for pane_contents, restore_value in ((True, "on"), (False, "off")):
+            with self.subTest(pane_contents=pane_contents), patch("letee.resurrect.pane_log.save"):
                 fake = FakeTmux(running=True)
                 self.assertEqual(self.run_with(fake, resurrect.save, pane_contents), "saved")
-                scripts = [call for call in fake.calls if "run-shell" in call]
-                self.assertEqual(len(scripts), 2)
-                for script in scripts:
-                    self.assertEqual(script[5:9], ("set", "-g", "@resurrect-capture-pane-contents", value))
+                restore, save = [call[5:9] for call in fake.calls if "run-shell" in call]
+                self.assertEqual(restore, ("set", "-g", "@resurrect-capture-pane-contents", restore_value))
+                self.assertEqual(save, ("set", "-g", "@resurrect-capture-pane-contents", "off"))
+
+    def test_save_captures_pane_contents_after_script(self):
+        fake = FakeTmux(running=True, ready=True)
+        with patch("letee.resurrect.pane_log.save") as pane_save, \
+             patch("letee.resurrect.pane_log.forget") as forget:
+            self.assertEqual(self.run_with(fake, resurrect.save), "saved")
+        pane_save.assert_called_once_with(resurrect._tmux, self.state)
+        forget.assert_not_called()
+
+    def test_disabled_pane_contents_forgets_scrollback(self):
+        fake = FakeTmux(running=True, ready=True)
+        with patch("letee.resurrect.pane_log.save") as pane_save, \
+             patch("letee.resurrect.pane_log.forget") as forget:
+            self.assertEqual(self.run_with(fake, resurrect.save, False), "saved")
+        pane_save.assert_not_called()
+        forget.assert_called_once_with(self.state)
+
+    def test_pane_capture_failure_fails_save(self):
+        fake = FakeTmux(running=True, ready=True)
+        with patch("letee.resurrect.pane_log.save", side_effect=subprocess.CalledProcessError(1, "tmux")):
+            self.assertEqual(self.run_with(fake, resurrect.save), "failed")
+
+    def test_failed_script_skips_pane_capture(self):
+        fake = FakeTmux(running=True, ready=True, script_rc=1)
+        with patch("letee.resurrect.pane_log.save") as pane_save:
+            self.assertEqual(self.run_with(fake, resurrect.save), "failed")
+        pane_save.assert_not_called()
 
     def test_failed_restore_check_prevents_save(self):
         self.save_exists()
@@ -296,7 +325,8 @@ class SaveTest(ResurrectTestCase):
             timeouts.append(kwargs["timeout"])
             return fake(argv)
 
-        with patch("letee.resurrect.load_timing", return_value=Timing(session_restore_timeout=42)):
+        with patch("letee.resurrect.load_timing", return_value=Timing(session_restore_timeout=42)), \
+             patch("letee.resurrect.pane_log.save"):
             self.assertEqual(self.run_with(recording, resurrect.save), "saved")
         command = fake.calls[-1]
         self.assertEqual(command[:5], ("set", "-g", "@resurrect-dir", str(self.state), ";"))
@@ -524,24 +554,6 @@ class RestorePaneProcessTest(VendoredScriptTestCase):
         for command in ("less notes.txt", "make test"):
             with self.subTest(command=command):
                 self.assertEqual(self.restore(command, existing=":work:1:0"), [])
-
-
-class PaneContentsArchiveTest(VendoredScriptTestCase):
-    def test_failed_gzip_keeps_previous_archive(self):
-        state = self.tmp / "state"
-        (state / "save" / "pane_contents").mkdir(parents=True)
-        (state / "save" / "pane_contents" / "pane-work:1.0").write_text("new\n")
-        archive = state / "pane_contents.tar.gz"
-        archive.write_bytes(b"previous")
-        failing = self.tmp / "failing"
-        failing.mkdir()
-        (failing / "gzip").write_text("#!/bin/sh\ncat >/dev/null\nexit 1\n")
-        (failing / "gzip").chmod(0o755)
-        self.assertNotEqual(self.bash("pane_contents_create_archive", path=failing).returncode, 0)
-        self.assertEqual(archive.read_bytes(), b"previous")
-        self.assertEqual(self.bash("pane_contents_create_archive").returncode, 0)
-        listing = subprocess.run(["tar", "tzf", str(archive)], capture_output=True, text=True, check=True).stdout
-        self.assertIn("pane-work:1.0", listing)
 
 
 def pane(host, session="work", pane_id="%1"):

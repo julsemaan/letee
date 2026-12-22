@@ -64,7 +64,7 @@ set -g @resurrect-processes '"~claude->claude --continue"'
 
 `set -g @resurrect-processes false` stops letee from restarting or typing any program.
 
-Saves live in `${XDG_STATE_HOME:-~/.local/state}/letee/resurrect` on each host, readable only by you. They include each pane's scrollback, so anything printed in a pane ends up on disk. Set `session_restore_pane_contents = false` to skip it. Changes made while no sidebar runs for a host are not saved. Don't enable `@continuum-restore` on `letee.inner`; letee already decides when to restore. Turn the feature off with `session_restore = false` in the [configuration](https://github.com/julsemaan/letee/blob/main/docs/configuration.md).
+Saves live in `${XDG_STATE_HOME:-~/.local/state}/letee/resurrect` on each host, readable only by you. They include each pane's scrollback, so anything printed in a pane ends up on disk. Set `session_restore_pane_contents = false` to stop saving it and delete what was saved. Changes made while no sidebar runs for a host are not saved. Don't enable `@continuum-restore` on `letee.inner`; letee already decides when to restore. Turn the feature off with `session_restore = false` in the [configuration](https://github.com/julsemaan/letee/blob/main/docs/configuration.md).
 
 ## Named cockpits
 

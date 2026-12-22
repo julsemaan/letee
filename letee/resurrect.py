@@ -15,7 +15,7 @@ import subprocess
 import threading
 from typing import TYPE_CHECKING
 
-from . import diagnostics, sessions
+from . import diagnostics, pane_log, sessions
 from .config import file_lock, load_session_restore_pane_contents, load_timing
 
 if TYPE_CHECKING:
@@ -55,9 +55,10 @@ def _tmux(*args: str, timeout: float | None = None) -> subprocess.CompletedProce
     )
 
 
-def _script(name: str, *args: str, pane_contents: bool) -> tuple[str, ...]:
+def _script(name: str, *args: str, pane_contents: bool = False) -> tuple[str, ...]:
     """Point resurrect at letee's save dir and settings, then run one of its scripts.
 
+    pane_log captures pane contents, so resurrect only replays them on restore.
     run-shell blocks until the script finishes, so callers can hold the lock for its whole run.
     """
     command = shlex.join(("bash", str(scripts_dir() / name), *args))
@@ -111,6 +112,8 @@ def _ensure_restored(pane_contents: bool) -> str:
         elif not running:
             _tmux("new-session", "-d", "-s", _PLACEHOLDER_SESSION)
         try:
+            if pane_contents:
+                pane_log.prepare_restore(state_dir())
             with diagnostics.operation("resurrect.restore.script") as span:
                 result = _tmux(*_script("restore.sh", pane_contents=pane_contents),
                                timeout=load_timing().session_restore_timeout)
@@ -148,8 +151,14 @@ def _save(pane_contents: bool) -> str:
     with _lock(blocking=False) as acquired:
         if not acquired:
             return "busy"
-        result = _tmux(*_script("save.sh", "quiet", pane_contents=pane_contents), timeout=load_timing().session_restore_timeout)
-        return "saved" if result.returncode == 0 else "failed"
+        result = _tmux(*_script("save.sh", "quiet"), timeout=load_timing().session_restore_timeout)
+        if result.returncode != 0:
+            return "failed"
+        if pane_contents:
+            pane_log.save(_tmux, state_dir())
+        else:
+            pane_log.forget(state_dir())
+        return "saved"
 
 
 def forget() -> str:
