@@ -26,7 +26,7 @@ class NativeCodexTests(unittest.TestCase):
     @patch.object(d, "load_experimental_native_codex", return_value=True)
     def test_mapping_identity_names_and_merge(self, _):
         ids = set()
-        for state, expected in {"working": "working", "blocked": "input-required", "idle": "idle", "done": "completed", "error": "failed", "future": "unknown"}.items():
+        for state, expected in {"working": "working", "blocked": "input-required", "idle": "idle", "done": "idle", "error": "failed", "future": "unknown"}.items():
             snapshot = d._parse_source_snapshot(report(state), kind="local")
             agent, = snapshot.agents
             ids.add(agent.agent_id)

@@ -170,7 +170,7 @@ def _agent_sort_key(agent: AgentEntry) -> tuple[str, str, int, int, str]:
 
 NATIVE_CODEX_STATES = {
     "working": "working", "blocked": "input-required", "idle": "idle",
-    "done": "completed", "error": "failed",
+    "done": "idle", "error": "failed",
 }
 
 

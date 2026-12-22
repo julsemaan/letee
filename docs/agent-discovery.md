@@ -16,7 +16,7 @@ emitting OSC 7501. Native entries work without remote Python or an agent-status
 directory. The default plugin path is unchanged for other agents and servers.
 
 Native `working`, `blocked`, `idle`, `done`, and `error` map to `working`,
-`input-required`, `idle`, `completed`, and `failed`. Unknown states remain
+`input-required`, `idle`, `idle`, and `failed`. Unknown states remain
 unknown. Entries use stable pane identity and have no fabricated timestamps,
 so no native working-duration estimate is available.
 
