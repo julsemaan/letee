@@ -29,6 +29,7 @@ DEFAULT_REMOTE_SESSION_CACHE_SIZE_PER_HOST = 6
 DEFAULT_SSH_IMAGE_PASTE = True
 DEFAULT_TMUX_CONFIG_OVERLAY = True
 DEFAULT_SESSION_RESTORE = True
+DEFAULT_EXPERIMENTAL_NATIVE_CODEX = True
 CONFIG_TEXT = f'''hosts = []
 prefix = "{DEFAULT_PREFIX}"
 sidebar_width = {DEFAULT_SIDEBAR_WIDTH}
@@ -41,6 +42,7 @@ remote_session_cache_size_per_host = {DEFAULT_REMOTE_SESSION_CACHE_SIZE_PER_HOST
 ssh_image_paste = {str(DEFAULT_SSH_IMAGE_PASTE).lower()}
 tmux_config_overlay = true
 session_restore = true
+experimental_native_codex = {str(DEFAULT_EXPERIMENTAL_NATIVE_CODEX).lower()}
 '''
 
 
@@ -418,6 +420,15 @@ def load_agent_panel_resize_step() -> int:
             f"Invalid config {cfg}: agent_panel_resize_step must be an integer from 1 through 100"
         )
     return step
+
+
+def load_experimental_native_codex() -> bool:
+    cfg, data = _load_config()
+    enabled = data.get("experimental_native_codex", DEFAULT_EXPERIMENTAL_NATIVE_CODEX)
+    if not isinstance(enabled, bool):
+        diagnostics.error(handling="exit", reason="invalid_experimental_native_codex")
+        raise SystemExit(f"Invalid config {cfg}: experimental_native_codex must be a boolean")
+    return enabled
 
 
 def load_persistent_ssh() -> bool:

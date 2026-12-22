@@ -1,6 +1,37 @@
 # Agent discovery
 
-Letee finds coding agents through JSON status files written by the `agent-status` plugin. Install the plugin in every agent you want to see, on every machine that runs them, local or remote.
+Letee finds coding agents through JSON status files written by the `agent-status` plugin. Native Codex discovery is enabled by default where supported and does not need the plugin. Install the plugin for other agents and unsupported servers, local or remote.
+
+## Experimental native Codex
+
+Native OSC 7501 discovery is enabled by default. Opt out with this letee config:
+
+```toml
+experimental_native_codex = false
+```
+
+This requires experimental tmux on the local or remote reporting server, tested
+at pinned master revision `b2a01282069146476ceca974ff255437ff00865e`, and Codex
+emitting OSC 7501. Native entries work without remote Python or an agent-status
+directory. The default plugin path is unchanged for other agents and servers.
+
+Native `working`, `blocked`, `idle`, `done`, and `error` map to `working`,
+`input-required`, `idle`, `idle`, and `failed`. Unknown states remain
+unknown. Entries use stable pane identity and have no fabricated timestamps,
+so no native working-duration estimate is available.
+
+Warning: tmux can retain status indefinitely after exit, suspension, SIGKILL,
+and replacement by an unrelated foreground process. This experiment does not
+establish reporter ownership. Real Codex lifecycle validation, including shared
+daemon, clean exit and editor handoff, is still outstanding.
+The kill action targets the current foreground job in the pane. Check the pane
+first: killing a stale native entry can terminate an unrelated replacement job.
+
+Only panes actually reporting Codex override duplicate plugin Codex entries.
+Empty fields cannot establish tmux support. Clearing the native report removes
+the native entry and restores plugin fallback, even if that plugin status is
+old. Unsupported servers always retain plugin fallback. No polling interval or
+background service changes are involved.
 
 ## Install the plugin
 
