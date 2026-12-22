@@ -1,13 +1,13 @@
 # Agent discovery
 
-Letee finds coding agents through JSON status files written by the `agent-status` plugin. Install the plugin in every agent you want to see, on every machine that runs them, local or remote.
+Letee finds coding agents through JSON status files written by the `agent-status` plugin. Native Codex discovery is enabled by default where supported and does not need the plugin. Install the plugin for other agents and unsupported servers, local or remote.
 
 ## Experimental native Codex
 
-Native OSC 7501 discovery is disabled by default. Opt in with this letee config:
+Native OSC 7501 discovery is enabled by default. Opt out with this letee config:
 
 ```toml
-experimental_native_codex = true
+experimental_native_codex = false
 ```
 
 This requires experimental tmux on the local or remote reporting server, tested

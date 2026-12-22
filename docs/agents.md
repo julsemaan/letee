@@ -2,7 +2,7 @@
 
 ## Requirement
 
-Letee discovers coding agents by reading JSON status files written by the `agent-status` plugin. The plugin is required by default. Experimental native Codex discovery is an opt-in exception described below. Install it in every coding agent you want letee to discover, local or remote.
+Letee discovers coding agents by reading JSON status files written by the `agent-status` plugin. The plugin is required except for experimental native Codex discovery, which is enabled by default where supported. Install it in every other coding agent you want letee to discover, local or remote.
 
 The Claude Code and Codex plugin hooks run on the Python behind the `agent-status` command, which the letee install script provides. Without that command on PATH, they need `python3` 3.10 or newer.
 
@@ -10,9 +10,9 @@ For a concise setup and discovery checklist, see the local [agent discovery guid
 
 ## Experimental native Codex
 
-Set `experimental_native_codex = true` in letee's TOML config to try native
-OSC 7501 reports. The default is `false`. This requires an experimental tmux
-build on each reporting machine, tested at revision
+Native OSC 7501 discovery is enabled by default. Set
+`experimental_native_codex = false` in letee's TOML config to opt out.
+This requires an experimental tmux build on each reporting machine, tested at revision
 `b2a01282069146476ceca974ff255437ff00865e`, and a Codex that emits OSC 7501.
 It does not require Python or the plugin for native entries.
 

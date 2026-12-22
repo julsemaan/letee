@@ -35,9 +35,10 @@ The investigation below is retained as evidence, not a claim of accurate discove
 
 The user subsequently explicitly approved an experimental opt-in implementation
 with stale status and real Codex validation outstanding, superseding the original
-lifecycle gate for this limited scope. `experimental_native_codex` defaults to
-false. Native reports override plugin Codex only on reporting panes; without a
-reliable empty-pane capability probe, clear restores plugin fallback. Reports
+lifecycle gate for this limited scope. `experimental_native_codex` now defaults to
+true; explicit `false` still opts out. Native reports override plugin Codex only
+on reporting panes; without a reliable empty-pane capability probe, clear
+restores plugin fallback. Reports
 can remain stale indefinitely, including across foreground replacement. There
 are no fabricated timestamps, ownership heuristics, new services or polling
 changes. Accurate lifecycle discovery still requires the validation below.

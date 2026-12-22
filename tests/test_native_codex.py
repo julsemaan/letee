@@ -1,4 +1,5 @@
 import json
+import tomllib
 from datetime import datetime, timezone
 import unittest
 from unittest.mock import patch
@@ -16,7 +17,8 @@ class NativeCodexTests(unittest.TestCase):
             with patch.object(config, "_load_config", return_value=("test", {"experimental_native_codex": value})):
                 self.assertIs(config.load_experimental_native_codex(), value)
         with patch.object(config, "_load_config", return_value=("test", {})):
-            self.assertFalse(config.load_experimental_native_codex())
+            self.assertTrue(config.load_experimental_native_codex())
+        self.assertIs(tomllib.loads(config.CONFIG_TEXT)["experimental_native_codex"], True)
         with patch.object(config, "_load_config", return_value=("test", {"experimental_native_codex": "true"})):
             with self.assertRaises(SystemExit):
                 config.load_experimental_native_codex()
