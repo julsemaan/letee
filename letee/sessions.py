@@ -504,6 +504,11 @@ TMUX_PATH_MARKER = "LETEE_TMUX="
 WARM_MARKER = "LETEE_WARM=1"
 
 
+def install_argv(host: str) -> tuple[str, ...]:
+    """Install (or upgrade) letee on host over an interactive SSH session."""
+    return ssh_command("-t", validate_host(host), INSTALL_COMMAND, interactive=True)
+
+
 def remote_letee_command(*args: str) -> str:
     """Resolve letee on the login PATH, then at the installer's default location."""
     command = (

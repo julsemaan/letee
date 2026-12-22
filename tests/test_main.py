@@ -244,6 +244,11 @@ class MainTest(unittest.TestCase):
         set_tmux.assert_called_once_with("work")
         sidebar.assert_called_once_with()
 
+    def test_install_remote_dispatches_target(self):
+        with patch("letee.remote_install.main", return_value=0) as install:
+            self.assertEqual(main(["install-remote", "dev", "work"]), 0)
+        install.assert_called_once_with(Target("ssh", "work", "dev"))
+
     def test_toggle_sidebar_dispatches_with_named_server(self):
         with patch("letee.__main__.cockpit.toggle_sidebar", return_value=0) as toggle:
             self.assertEqual(main(["-L", "work", "toggle-sidebar"]), 0)
