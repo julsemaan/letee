@@ -30,6 +30,7 @@ DEFAULT_SSH_IMAGE_PASTE = True
 DEFAULT_TMUX_CONFIG_OVERLAY = True
 DEFAULT_SESSION_RESTORE = True
 DEFAULT_SESSION_RESTORE_PANE_CONTENTS = True
+DEFAULT_EXPERIMENTAL_NATIVE_CODEX = True
 CONFIG_TEXT = f'''hosts = []
 prefix = "{DEFAULT_PREFIX}"
 sidebar_width = {DEFAULT_SIDEBAR_WIDTH}
@@ -43,6 +44,7 @@ ssh_image_paste = {str(DEFAULT_SSH_IMAGE_PASTE).lower()}
 tmux_config_overlay = true
 session_restore = true
 session_restore_pane_contents = true
+experimental_native_codex = {str(DEFAULT_EXPERIMENTAL_NATIVE_CODEX).lower()}
 '''
 
 
@@ -433,6 +435,10 @@ def _load_bool(key: str, default: bool) -> bool:
 
 def load_persistent_ssh() -> bool:
     return _load_bool("persistent_ssh", DEFAULT_PERSISTENT_SSH)
+
+
+def load_experimental_native_codex() -> bool:
+    return _load_bool("experimental_native_codex", DEFAULT_EXPERIMENTAL_NATIVE_CODEX)
 
 
 def _cache_limit(name: str, default: int) -> int:
