@@ -10924,8 +10924,8 @@ class PrefixActionTest(OperationTestCase):
                 with patch.object(sidebar, "EffectRunner", return_value=actions):
                     self._run([curses.KEY_F12, curses.KEY_F5, STOP], [target], target, data, current_agent="id")
                 self.assertEqual(actions.submit.call_count, 2 if agents else 0)
-                for call in actions.submit.call_args_list:
-                    self.assertEqual(call.args[0], Effect("switch_pane", pane, message="id"))
+                for submit_call in actions.submit.call_args_list:
+                    self.assertEqual(submit_call.args[0], Effect("switch_pane", pane, message="id"))
 
     def test_focus_selects_active_entries_without_switching(self):
         targets = [Target("local", f"session-{i}") for i in range(8)]
