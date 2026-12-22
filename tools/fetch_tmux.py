@@ -1,4 +1,4 @@
-"""Fetch and stage the pinned tmux binaries used by letee's outer cockpit."""
+"""Stage letee's pinned tmux binaries from committed local archives."""
 
 from __future__ import annotations
 
@@ -12,11 +12,12 @@ import shutil
 import stat
 import tarfile
 import tempfile
-from urllib.request import urlopen
 
-TMUX_VERSION = "3.7c"
+TMUX_VERSION = "next-3.9"         # what `tmux -V` reports after "tmux "
+TMUX_BUILD = "20261212-264e7494"  # version part of the asset file names
+RELEASE_TAG = "preview"           # for a stable release: TMUX_BUILD = TMUX_VERSION, RELEASE_TAG = f"v{TMUX_VERSION}"
 UPSTREAM_REPOSITORY = "https://github.com/tmux/tmux-builds"
-RELEASE_URL = f"{UPSTREAM_REPOSITORY}/releases/tag/v{TMUX_VERSION}"
+RELEASE_URL = f"{UPSTREAM_REPOSITORY}/releases/tag/{RELEASE_TAG}"
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PROVENANCE_FILENAME = "provenance.json"
 EXPECTED_LICENSES = frozenset(
@@ -38,7 +39,7 @@ class Artifact:
     vendor_path: str | None = None
 
 
-_RELEASE_BASE = f"{UPSTREAM_REPOSITORY}/releases/download/v{TMUX_VERSION}"
+_RELEASE_BASE = f"{UPSTREAM_REPOSITORY}/releases/download/{RELEASE_TAG}"
 
 
 def _artifact(filename: str, sha256: str, vendor_path: str | None = None) -> Artifact:
@@ -46,24 +47,24 @@ def _artifact(filename: str, sha256: str, vendor_path: str | None = None) -> Art
 
 
 def _binary_artifact(platform: str, sha256: str) -> Artifact:
-    return _artifact(f"tmux-{TMUX_VERSION}-{platform}.tar.gz", sha256, f"{platform}/tmux")
+    return _artifact(f"tmux-{TMUX_BUILD}-{platform}.tar.gz", sha256, f"{platform}/tmux")
 
 
 BINARY_ARTIFACTS = (
-    _binary_artifact("linux-x86_64", "cc56bd1cc873eb6089c615f0496b072385bda8a6d944069f38564a5d49c128aa"),
-    _binary_artifact("linux-arm64", "29dcb978da2a4b0cf6790f9e004865dac239a3ba03bbf776dddacce23d03831b"),
-    _binary_artifact("macos-x86_64", "1c21f9ade964e4a539be05ffe3a4e95854ab76a0a9c4c05d0ffbe7fc6c4d783f"),
-    _binary_artifact("macos-arm64", "0a763dd0380aa980d239509654da1bc7455843706a3c050f6709c8cd2e13d12d"),
+    _binary_artifact("linux-x86_64", "2603773eb1cd80731a827f4f008abcccda472f0d2aafb63bb45657fe66daaf17"),
+    _binary_artifact("linux-arm64", "0ebeb0256e5296bf96ff20321957dccd5eeb1cfea1cde6c0217dc8097a12d449"),
+    _binary_artifact("macos-x86_64", "8e7520f7dc5777b0a22068a028171a5e472ccfc2c7da307b23fb1b7fc64dbd8b"),
+    _binary_artifact("macos-arm64", "9e8e502d763fb6fe1d946fddd8041540db6cb9df1b0bc3f3aa718f50a436f244"),
 )
 LICENSE_ARTIFACT = _artifact(
     "LICENSES.tar.gz",
-    "094905d3ba42397c65fecd817dc29736dd14bd35e75600441403a365125f47d1",
+    "1924b63d10b975790a4b5976a6ca9c9690d38e8a6838a273709fc8962e9ff5e7",
 )
 ARTIFACTS = BINARY_ARTIFACTS + (LICENSE_ARTIFACT,)
 
 
 class ChecksumMismatch(ValueError):
-    """An existing or downloaded archive does not match its pinned digest."""
+    """A local archive does not match its pinned digest."""
 
 
 def _is_regular(path: Path) -> bool:
@@ -197,37 +198,6 @@ def _expected_provenance() -> dict[str, object]:
     }
 
 
-def _download(artifact: Artifact, destination: Path) -> None:
-    if os.path.lexists(destination):
-        _require_regular(destination, "archive")
-    fd, temporary_name = tempfile.mkstemp(
-        prefix=f".{artifact.filename}.", suffix=".tmp", dir=destination.parent
-    )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(fd, "wb") as output:
-            with urlopen(artifact.url, timeout=60) as response:
-                while chunk := response.read(1024 * 1024):
-                    output.write(chunk)
-        verify_sha256(temporary, artifact.sha256)
-        os.replace(temporary, destination)
-    except Exception:
-        temporary.unlink(missing_ok=True)
-        raise
-
-
-def _ensure_archive(artifact: Artifact, destination: Path) -> None:
-    if os.path.lexists(destination):
-        _require_regular(destination, "archive")
-        try:
-            verify_sha256(destination, artifact.sha256)
-        except ChecksumMismatch:
-            _download(artifact, destination)
-            return
-        return
-    _download(artifact, destination)
-
-
 def _read_verified_archive(artifact: Artifact, path: Path) -> dict[str, bytes]:
     verify_sha256(path, artifact.sha256)
     expected = {"tmux"} if artifact.vendor_path else EXPECTED_LICENSES
@@ -307,16 +277,16 @@ def fetch(root: Path = PROJECT_ROOT) -> None:
     root = Path(root)
     release_dir = root / "release-assets"
     vendor_root = root / "letee" / "_vendor" / "tmux"
-    _ensure_directory(release_dir, "release-assets directory")
-    _ensure_directory(vendor_root.parent, "vendor parent directory")
+    _require_directory(release_dir, "release-assets directory")
     archives = tuple(ARTIFACTS)
     archive_paths = {artifact.filename: release_dir / artifact.filename for artifact in archives}
 
-    if all(_is_regular(path) for path in archive_paths.values()) and _vendor_matches(vendor_root, archive_paths, archives):
-        return
-
     for artifact in archives:
-        _ensure_archive(artifact, archive_paths[artifact.filename])
+        verify_sha256(archive_paths[artifact.filename], artifact.sha256)
+
+    _ensure_directory(vendor_root.parent, "vendor parent directory")
+    if _vendor_matches(vendor_root, archive_paths, archives):
+        return
 
     contents = {
         artifact.filename: _read_verified_archive(artifact, archive_paths[artifact.filename])

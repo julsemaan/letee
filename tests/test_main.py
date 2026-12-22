@@ -20,6 +20,10 @@ from tests import disable_session_restore
 
 def setUpModule():
     disable_session_restore()
+    for name, value in (("_attach_features", "clipboard"), ("load_ssh_image_paste", False)):
+        patcher = patch.object(sessions, name, return_value=value)
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
 
 
 MAIN_MODULE = importlib.import_module("letee.__main__")
@@ -574,6 +578,17 @@ class MainTest(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, rf"Invalid host: {host!r}"):
                         main(["create", "ssh", "--", host, "work"])
                     create.assert_not_called()
+
+    def test_create_ssh_accepts_user_at_host(self):
+        with (
+            patch("letee.operations.sessions.create", side_effect=SystemExit("stop")) as create,
+            patch("letee.cockpit.right_pane", return_value="pane"),
+            patch("letee.__main__.cockpit.switch"),
+        ):
+            with self.assertRaisesRegex(SystemExit, "stop"):
+                main(["create", "ssh", "julien@example.com", "work"])
+
+        create.assert_called_once_with(Target("ssh", "work", "julien@example.com"))
 
     def test_create_local_keeps_option_like_session_support(self):
         target = Target("local", "-V")

@@ -30,7 +30,7 @@ from .config import (
     load_status_timeout,
     load_timing,
 )
-from .names import PaneTarget, Target, validate_session_name
+from .names import PaneTarget, Target, validate_host, validate_session_name
 from .workspace import RETRYING_STATUSES, AgentActivity, visible_agents
 from .runtime import _focused_agent_id as _focused_agent_id
 
@@ -42,6 +42,9 @@ _ORDER_WORDS = {"priority": "Priority", "session": "Session"}
 _ORDER_GAP = "  "
 _COLLAPSE = {False: "«", True: "<<"}  # keyed by ASCII mode
 NAME_RULE = "Letters, numbers, _ -"  # names.SESSION_NAME_RE
+HOST_RULE = "SSH alias or user@host: letters, numbers, _ . - @"  # names.validate_host
+# Add views that read typed text and show the cursor.
+_TEXT_VIEWS = ("search", "name", "host")
 _MORE = {"up": {False: "↑ more", True: "^ more"}, "down": {False: "↓ more", True: "v more"}}  # keyed by ASCII mode
 _SEPARATOR = {False: " · ", True: " - "}  # keyed by ASCII mode
 MOVE_SCROLL_INTERVAL = 0.2
@@ -82,7 +85,7 @@ class InputEvent:
 @dataclass
 class SidebarState:
     filter_text: str = ""
-    add_view: Literal["location", "search", "name"] | None = None
+    add_view: Literal["location", "search", "name", "host"] | None = None
     creation_host: str | None = None
     creation_text: str = ""
     rename_target: Target | None = None
@@ -123,7 +126,7 @@ class SidebarState:
 @dataclass(frozen=True)
 class Entry:
     label: str
-    kind: str  # section | session | agent | order | create | location | unavailable
+    kind: str  # section | session | agent | order | create | location | add_host | host_unavailable | unavailable
     target: Target | None = None
     host: str | None = None
     unavailable_favorite: bool = False
@@ -597,6 +600,8 @@ def _sync_active_session(
             return interrupted if interrupted == target else None
     if target is None:
         return None
+    if sessions.remote_restoring(target):
+        return interrupted
 
     def run(effect: Effect) -> bool:
         diagnostics.log("restoration_requested", **_trace_effect(effect), status=_target_status(target, snapshot))
@@ -717,7 +722,7 @@ def _entries(snapshot: SessionSnapshot, favorites: list[Target] | None = None) -
     slots = {target: slot for slot, target in enumerate(favorites[:9], 1)}
     out: list[Entry] = []
     for target in favorites:
-        status = _target_status(target, snapshot)
+        status = "restoring…" if sessions.remote_restoring(target) else _target_status(target, snapshot)
         out.append(Entry(
             target.session,
             "session",
@@ -844,9 +849,11 @@ def _add_entries(
         entries.append(Entry(f"localhost: {_unavailable_reason(snapshot.local)}", "unavailable", host=""))
     for remote_host, source in snapshot.remotes.items():
         if source is None or not source.available:
-            entries.append(Entry(f"{remote_host}: {_unavailable_reason(source)}", "unavailable", host=remote_host))
-    if not entries or not any(entry.kind == "location" for entry in entries):
+            # Selectable so a broken or mistyped host can be inspected and removed.
+            entries.append(Entry(f"{remote_host}: {_unavailable_reason(source)}", "host_unavailable", host=remote_host))
+    if not any(entry.kind == "location" for entry in entries):
         entries.append(Entry("No available locations", "hint"))
+    entries.append(Entry("add host", "add_host"))
     return entries
 
 
@@ -855,12 +862,7 @@ def _open_add(state: SidebarState, snapshot: SessionSnapshot) -> None:
     state.focused_region = "sessions"
     state.selected_index = 0
     state.selected_target = None
-    locations = _available_locations(snapshot)
-    if len(locations) == 1:
-        state.add_view = "search"
-        state.creation_host = locations[0][1]
-    else:
-        state.add_view = "location"
+    state.add_view = "location"
 
 
 def _select_location(state: SidebarState, host: str) -> None:
@@ -882,17 +884,22 @@ def _start_rename(state: SidebarState, target: Target) -> None:
     state.rename_target = target
 
 
-def _add_back(state: SidebarState, snapshot: SessionSnapshot) -> None:
+def _start_add_host(state: SidebarState) -> None:
+    _clear_status(state)
+    state.add_view = "host"
+    state.creation_host = None
+    state.creation_text = ""
+
+
+def _add_back(state: SidebarState) -> None:
     _clear_status(state)
     state.add_button_selected = False
-    if (
-        state.rename_target is None
-        and state.add_view == "search"
-        and len(_available_locations(snapshot)) > 1
-    ):
+    if state.rename_target is None and state.add_view in ("search", "host"):
         state.add_view = "location"
         state.filter_text = ""
         state.creation_host = None
+        state.creation_text = ""
+        state.focused_region = "sessions"
         return
     _reset_add(state)
 
@@ -1005,8 +1012,11 @@ def _update_agent_alerts(
     return changed
 
 
+_SELECTABLE_KINDS = ("session", "location", "create", "add_host", "host_unavailable")
+
+
 def _selectable(entries: list[Entry]) -> list[int]:
-    return [i for i, entry in enumerate(entries) if entry.kind in ("session", "location", "create")]
+    return [i for i, entry in enumerate(entries) if entry.kind in _SELECTABLE_KINDS]
 
 
 def _selected_index(entries: list[Entry], target: Target | None) -> int:
@@ -1245,6 +1255,11 @@ def _apply_effect(
     if effect.automatic and result.stale_navigation:
         _log_effect_applied(result, state)
         return False
+    if result.stale_navigation and effect.kind in ("add_switch", "create"):
+        # Manual additions only go stale when canceled before anything is saved.
+        state.favorites[:] = result.favorites
+        _log_effect_applied(result, state)
+        return False
     if result.error and not result.partial_success:
         if effect.kind == "save_favorites":
             state.favorites[:] = result.favorites
@@ -1378,6 +1393,16 @@ def _execute(
 class EffectRunner:
     def __init__(self) -> None:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="letee-action")
+        self._recovery_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="letee-recovery")
+        # Explicit navigation must not queue behind background restores waiting on one host.
+        self._navigation_recovery_executor = ThreadPoolExecutor(thread_name_prefix="letee-navigation-recovery")
+        self._recoveries: dict[Target, Future[EffectResult]] = {}
+        # Replaced recoveries still report back so the reconciler can clear their pending request.
+        self._superseded_recoveries: list[Future[EffectResult]] = []
+        self._recovery_revisions: dict[Target | PaneTarget, int] = {}
+        self._recovery_effects: dict[Target, Effect] = {}
+        self._recovery_followups: dict[Target, tuple[Effect, tuple[Target, ...], str | None, int]] = {}
+        self._navigation_revision = 0
         self._future: Future[EffectResult] | None = None
         self._effect: Effect | None = None
         self._action_id: str | None = None
@@ -1478,6 +1503,52 @@ class EffectRunner:
         input_id: str | None = None,
     ) -> bool:
         effect = operations.capture(effect)
+        remote_recovery = operations.needs_remote_recovery(effect)
+        running = self._recovery_effects.get(effect.target) if remote_recovery else None
+        # An explicit request that overlaps background preparation waits for it instead of being dropped.
+        follow_up = (
+            running is not None and not effect.automatic
+            and running.automatic and running.kind == "ensure_created"
+        )
+        if running is not None and (effect.automatic or (
+            self._recovery_revisions[effect.target] == self._navigation_revision
+            and (not follow_up or effect.target in self._recovery_followups)
+        )):
+            return False
+        # A request the busy runner rejects must not invalidate the work it already accepted.
+        rejected = not remote_recovery and self._future is not None and not (
+            self._effect is not None
+            and self._effect.kind in ("switch", "switch_pane", "show_reconnecting", "ensure_created")
+            and effect.kind in ("switch", "switch_pane", "show_reconnecting")
+        )
+        if not rejected and not effect.automatic and effect.kind in (
+            "switch", "switch_pane", "add_switch", "create", "show_reconnecting"
+        ):
+            self._navigation_revision += 1
+        if remote_recovery or (not effect.automatic and effect.kind in (
+            "switch", "switch_pane", "add_switch", "create", "show_reconnecting"
+        )):
+            revision = self._navigation_revision
+            effect = replace(effect, navigation_current=lambda: self._navigation_revision == revision)
+        if remote_recovery:
+            if not effect.automatic and self._pending_navigation is not None:
+                old_effect, _, old_action_id, old_input_id = self._pending_navigation
+                self._pending_navigation = None
+                diagnostics.get_diagnostics(server=cockpit.tmux.SERVER).emit(
+                    "effect_result",
+                    **_trace_effect(old_effect),
+                    action_id=old_action_id,
+                    input_id=old_input_id,
+                    status="superseded",
+                    stale_navigation=True,
+                    **self._state_trace(),
+                )
+            if follow_up:
+                self._recovery_revisions[effect.target] = revision
+                self._recovery_followups[effect.target] = (effect, favorites, input_id, revision)
+            else:
+                self._start_recovery(effect, favorites, input_id, revision)
+            return True
         debug = diagnostics.get_diagnostics(server=cockpit.tmux.SERVER)
         action_id = debug.new_action_id()
         debug.emit(
@@ -1488,11 +1559,7 @@ class EffectRunner:
             **self._state_trace(),
         )
         if self._future is not None:
-            if (
-                self._effect is not None
-                and self._effect.kind in ("switch", "switch_pane", "show_reconnecting", "ensure_created")
-                and effect.kind in ("switch", "switch_pane", "show_reconnecting")
-            ):
+            if not rejected:
                 if self._pending_navigation is not None:
                     old_effect, _, old_action_id, old_input_id = self._pending_navigation
                     debug.emit(
@@ -1542,7 +1609,35 @@ class EffectRunner:
         self._start(effect, favorites, action_id, input_id)
         return True
 
+    def _start_recovery(
+        self,
+        effect: Effect,
+        favorites: tuple[Target, ...],
+        input_id: str | None,
+        revision: int,
+    ) -> None:
+        self._recovery_revisions[effect.target] = revision
+        self._recovery_effects[effect.target] = effect
+        if effect.target in self._recoveries:
+            self._superseded_recoveries.append(self._recoveries[effect.target])
+        executor = self._recovery_executor if effect.automatic else self._navigation_recovery_executor
+        self._recoveries[effect.target] = executor.submit(
+            copy_context().run, self._run_effect, effect, favorites, None, input_id)
+
     def poll(self) -> EffectResult | None:
+        for future in self._superseded_recoveries:
+            if future.done():
+                self._superseded_recoveries.remove(future)
+                return future.result()
+        for target, future in list(self._recoveries.items()):
+            if future.done():
+                del self._recoveries[target]
+                del self._recovery_revisions[target]
+                del self._recovery_effects[target]
+                follow_up = self._recovery_followups.pop(target, None)
+                if follow_up is not None and follow_up[0].navigation_current():
+                    self._start_recovery(*follow_up)
+                return future.result()
         if self._future is None or not self._future.done():
             return None
         debug = diagnostics.get_diagnostics(server=cockpit.tmux.SERVER)
@@ -1608,10 +1703,33 @@ class EffectRunner:
     def close(self) -> None:
         with diagnostics.operation("effect_shutdown"):
             self._executor.shutdown(wait=True, cancel_futures=True)
+            self._recovery_executor.shutdown(wait=True, cancel_futures=True)
+            self._navigation_recovery_executor.shutdown(wait=True, cancel_futures=True)
 
 
 def _current_target() -> Target | None:
     return cockpit.current_target()
+
+
+class _HostsWatcher:
+    """Track `hosts` in config.toml so edits apply without restarting."""
+
+    def __init__(self) -> None:
+        # Read the revision first so an edit racing startup is still picked up.
+        self._revision = config.config_revision()
+        self.hosts = tuple(load_hosts())
+
+    def changed_hosts(self) -> tuple[str, ...] | None:
+        """Return the new host list after an edit to it; raise if config.toml is unreadable or invalid."""
+        revision = config.config_revision()
+        if revision == self._revision:
+            return None
+        self._revision = revision
+        hosts = tuple(load_hosts())
+        if hosts == self.hosts:
+            return None
+        self.hosts = hosts
+        return hosts
 
 
 class AsyncStatusPoller(runtime.StatusPoller):
@@ -1623,6 +1741,7 @@ class AsyncStatusPoller(runtime.StatusPoller):
         self._refresh_started_at = 0.0
         self._synchronize_pending = True
         self._sample_revision = config.sessions_revision()
+        self._cache_revision = None
 
     def _poll_state(self) -> StatusPollState:
         return StatusPollState(
@@ -1638,7 +1757,7 @@ class AsyncStatusPoller(runtime.StatusPoller):
 
     def _sample(
         self,
-        commands: tuple[tuple[str, Target | None], ...],
+        commands: tuple[runtime.StatusCommand, ...],
         generation: int,
         state: StatusPollState | None = None,
         synchronize: bool = False,
@@ -1658,11 +1777,11 @@ class AsyncStatusPoller(runtime.StatusPoller):
         sampled = False
         synchronized = False
         try:
-            for command, target in commands:
-                if command == "discard" and target is not None:
-                    self._poller.discard(target)
-                elif command == "refresh":
-                    self._poller.refresh()
+            self._apply_commands(commands)
+            revision = config.config_revision()
+            if revision != self._cache_revision:
+                operations.reconcile_cache()
+                self._cache_revision = revision
             launch_id, status, current_target, startup_deadline = operations.sample_target(
                 synchronize=synchronize, cached_target=state.current_target,
             )
@@ -1684,6 +1803,8 @@ class AsyncStatusPoller(runtime.StatusPoller):
             active_host = current_target.host if current_target and current_target.kind == "ssh" else None
             self._poller.tick(active_host)
             snapshot = self._poller.snapshot
+            if status.parked_bells:
+                snapshot = replace(snapshot, parked_bells=status.parked_bells)
             bell_target = status.bell_target
             stored_agent = status.current_agent
             pane_active = status.pane_active
@@ -1923,6 +2044,23 @@ def _search_key(
     return True
 
 
+def _edit_text(state: SidebarState, key: int) -> None:
+    """Shared editing for the rename and add-host fields."""
+    if key in (curses.KEY_BACKSPACE, 8, 127):
+        state.creation_text = state.creation_text[:-1]
+    elif 32 <= key <= 126 and len(state.creation_text) < 64:
+        state.creation_text += chr(key)
+
+
+def _host_key(state: SidebarState, key: int) -> str | None:
+    """Edit the add-host field; Enter returns the validated host."""
+    if key in (10, 13, curses.KEY_ENTER):
+        return validate_host(state.creation_text)
+    _edit_text(state, key)
+    _clear_status(state)
+    return None
+
+
 def _rename_key(
     state: SidebarState,
     key: int,
@@ -1933,9 +2071,7 @@ def _rename_key(
     if key in (27, 3):
         _reset_add(state)
         return None
-    if key in (curses.KEY_BACKSPACE, 8, 127):
-        state.creation_text = state.creation_text[:-1]
-    elif key in (10, 13, curses.KEY_ENTER):
+    if key in (10, 13, curses.KEY_ENTER):
         name = validate_session_name(state.creation_text)
         if _name_conflicts(
             name, state.creation_host or "", existing_sessions, state.rename_target
@@ -1945,9 +2081,7 @@ def _rename_key(
             _reset_add(state)
             return None
         return Effect("rename", target=state.rename_target, message=name)
-    elif 32 <= key <= 126 and len(state.creation_text) < 64:
-        state.creation_text += chr(key)
-
+    _edit_text(state, key)
     _clear_status(state)
     if _name_conflicts(
         state.creation_text, state.creation_host or "", existing_sessions, state.rename_target
@@ -2160,9 +2294,7 @@ def _entry_at_row(
         if entry_row < row_offsets[index + 1] - row_offsets[index]:
             if entries[index].kind == "order" and entry_row:
                 return None
-            return index if entries[index].kind in (
-                "session", "agent", "order", "create", "location"
-            ) else None
+            return index if entries[index].kind in (*_SELECTABLE_KINDS, "agent", "order") else None
         entry_row -= row_offsets[index + 1] - row_offsets[index]
     return None
 
@@ -2335,10 +2467,10 @@ def _draw_title(
 
 
 def _draw_text_field(
-    stdscr: curses.window, row: int, w: int, text: str, dimmed: bool, placeholder: str = "",
+    stdscr: curses.window, row: int, w: int, text: str, dimmed: bool, placeholder: str = "", label: str = "Name",
 ) -> tuple[int, int]:
     """The one input style: a muted label, then the typed text tail-clipped so the cursor stays visible."""
-    prefix = " Name: "
+    prefix = f" {label}: "
     room = max(0, w - _cell_width(prefix) - 1)
     visible = text[-room:] if room else ""
     label_attr = _color("hints") or curses.A_DIM
@@ -2385,8 +2517,11 @@ def _entry_lines(
         if len(entry.label) + 1 >= width:
             return [_truncate(entry.label + " ", width)]
         return [entry.label + " " + rule * (width - len(entry.label) - 1)]
-    if entry.kind == "create":
+    if entry.kind in ("create", "add_host"):
         return [_truncate_cells(f"{pointer} {icon['create']} {entry.label}", width)]
+    if entry.kind == "host_unavailable":
+        label = entry.label.replace("…", "...") if _ascii() else entry.label
+        return [_truncate_cells(f"{pointer} {icon['unavailable']} {label}", width)]
     if entry.kind == "location":
         location_icon = icon["local"] if entry.host == "" else icon["remote"]
         return [_truncate_cells(f"{pointer} {location_icon} {entry.label}", width)]
@@ -2441,7 +2576,7 @@ def _entry_attr(entry: Entry, active: bool, dimmed: bool = False, *, move_source
         attr = _color("section") or curses.A_BOLD
     elif entry.kind == "section":
         attr = _color("section") or curses.A_BOLD
-    elif entry.kind == "create":
+    elif entry.kind in ("create", "add_host"):
         attr = (_color("create") or 0) | curses.A_BOLD
     elif entry.unavailable_favorite:
         attr = _color("unavailable") or curses.A_DIM
@@ -2453,7 +2588,7 @@ def _entry_attr(entry: Entry, active: bool, dimmed: bool = False, *, move_source
         attr = 0
     elif entry.kind in ("hint", "empty"):
         attr = _color("hints") or curses.A_DIM
-    elif entry.kind == "unavailable":
+    elif entry.kind in ("unavailable", "host_unavailable"):
         attr = _color("unavailable") or curses.A_DIM
     else:
         attr = 0
@@ -2615,7 +2750,10 @@ def _footer_hints(
     if name_input:
         return [(enter, "open/create"), ("Esc", "back")]
     if adding:
-        return [(enter, "select"), ("Esc", "back")]
+        hints = [(enter, "select"), ("Esc", "back")]
+        if entry is not None and entry.kind in ("location", "host_unavailable") and entry.host:
+            hints.insert(1, (keys["remove"], "remove host"))
+        return hints
     resize = (f"{keys['resize_inc']}/{keys['resize_dec']}", "resize")
     if entry is None or entry.kind not in ("session", "agent", "order"):
         return [(enter, "add")]
@@ -2658,21 +2796,26 @@ def _draw_footer(stdscr: curses.window, h: int, w: int, hints: list[tuple[str, s
 
 
 def _draw_name(stdscr: curses.window, state: SidebarState, dimmed: bool = False) -> int | None:
+    """Draw the single-field input screen used by rename and add host."""
     stdscr.erase()
     h, w = stdscr.getmaxyx()
     width = max(1, w)
     attr = _color("title") or (curses.A_BOLD | curses.A_REVERSE)
     ascii_mode = _ascii()
-    # Same layout as add-search: the host lives in the title and the field sits on row 1.
-    host = "localhost" if state.creation_host == "" else (state.creation_host or "")
-    title = f" letee / Rename{_SEPARATOR[ascii_mode]}{host}" if host else " letee / Rename"
+    if state.add_view == "host":
+        title, label, placeholder, rule, action = " letee / Add host", "Host", "user@host or alias", HOST_RULE, "add"
+    else:
+        # Same layout as add-search: the host lives in the title and the field sits on row 1.
+        host = "localhost" if state.creation_host == "" else (state.creation_host or "")
+        title = f" letee / Rename{_SEPARATOR[ascii_mode]}{host}" if host else " letee / Rename"
+        label, placeholder, rule, action = "Name", "session-name", NAME_RULE, "rename"
     back_col = _draw_back_title(stdscr, width, title, attr, dimmed)
-    cursor = _draw_text_field(stdscr, 1, width, state.creation_text, dimmed, placeholder="session-name")
+    cursor = _draw_text_field(stdscr, 1, width, state.creation_text, dimmed, placeholder=placeholder, label=label)
     if h > 3:
-        message = f" {_icons()['unavailable']} {state.status}" if state.status else f" {NAME_RULE}"
+        message = f" {_icons()['unavailable']} {state.status}" if state.status else f" {rule}"
         message_attr = (_color("danger") or curses.A_BOLD) if state.status else (_color("hints") or curses.A_DIM)
         stdscr.addnstr(2, 0, _truncate_cells(message, width), width, _fade(message_attr) if dimmed else message_attr)
-    _draw_footer(stdscr, h, width, [("Enter" if ascii_mode else "↵", "rename"), ("Esc", "back")], dimmed)
+    _draw_footer(stdscr, h, width, [("Enter" if ascii_mode else "↵", action), ("Esc", "back")], dimmed)
     stdscr.move(*cursor)
     _refresh_screen(stdscr)
     return back_col
@@ -2932,7 +3075,8 @@ def run(stdscr: curses.window) -> None:
     initial_target = _current_target()
     tracking_revision = config.sessions_revision()
     state = SidebarState(favorites=list(config.load_sessions()), selected_target=initial_target)
-    poller = AsyncStatusPoller(DiscoveryPoller(load_hosts()), initial_target)
+    hosts_watcher = _HostsWatcher()
+    poller = AsyncStatusPoller(DiscoveryPoller(hosts_watcher.hosts), initial_target)
     actions = EffectRunner()
     if debug.enabled:
         tmux_version: str | None
@@ -3138,9 +3282,9 @@ def run(stdscr: curses.window) -> None:
         if key in (curses.KEY_UP, curses.KEY_DOWN, ord(sidebar_keys["navigate_up"]), ord(sidebar_keys["navigate_down"])):
             return True
         if key in (curses.KEY_BACKSPACE, 8, 127):
-            return state.add_view in ("search", "name")
+            return state.add_view in _TEXT_VIEWS
         return isinstance(key, int) and 32 <= key <= 126 and (
-            state.add_view in ("search", "name")
+            state.add_view in _TEXT_VIEWS
         )
 
     def trace_processed(
@@ -3322,7 +3466,7 @@ def run(stdscr: curses.window) -> None:
         _set_status(state, message, status_timeout, region)
 
     def sync_cursor() -> None:
-        curses.curs_set(1 if state.add_view in ("search", "name") else 0)
+        curses.curs_set(1 if state.add_view in _TEXT_VIEWS else 0)
 
     def read_prompt(
         prompt: str,
@@ -3721,7 +3865,7 @@ def run(stdscr: curses.window) -> None:
             debug.emit("sidebar_render", **render_trace, outcome="cache_miss")
             try:
                 with diagnostics.operation("sidebar_draw", **render_trace):
-                    if state.add_view == "name":
+                    if state.add_view in ("name", "host"):
                         add_col = _draw_name(stdscr, state, False)
                         footer_height = 1
                     else:
@@ -3913,6 +4057,16 @@ def run(stdscr: curses.window) -> None:
                 scroll_offset = state.scroll_offset
                 rebuild()
                 state.scroll_offset = min(scroll_offset, max(0, len(entries) - 1)) if scroll_offset is not None else None
+            if not burst_count:
+                try:
+                    hosts = hosts_watcher.changed_hosts()
+                except (OSError, UnicodeError, SystemExit) as error:
+                    # Keep polling the current hosts while the file is mid-edit or invalid.
+                    diagnostics.error(error, handling="status", operation="reload_hosts")
+                    show_status(str(error))
+                else:
+                    if hosts is not None:
+                        poller.set_hosts(hosts)
             if not burst_count and not actions.busy:
                 tracking = operations.tracking_snapshot(tracking_revision)
                 if tracking is not None:
@@ -4033,13 +4187,13 @@ def run(stdscr: curses.window) -> None:
                 else:
                     mark_input(True, "prefix_action")
                 continue
-            if state.add_view == "name":
+            if state.add_view in ("name", "host"):
                 if key in (curses.KEY_F6, curses.KEY_F7):
                     state.focused_region = "sessions" if key == curses.KEY_F6 else "agents"
                     _reset_selection(state, entries, state.focused_region)
                     mark_input(True, "focus_region")
                 elif key in (27, 3):
-                    _add_back(state, poller.snapshot)
+                    _add_back(state)
                     curses.curs_set(0)
                     rebuild()
                     mark_input(True, "escape")
@@ -4121,7 +4275,7 @@ def run(stdscr: curses.window) -> None:
                         )
                         if valid_back:
                             trace_mouse_map(input_id, "name", row, mouse_col, None, None)
-                            _add_back(state, poller.snapshot)
+                            _add_back(state)
                             trace_mouse_decision(
                                 input_id, "activate_add_back", row, mouse_col
                             )
@@ -4135,10 +4289,18 @@ def run(stdscr: curses.window) -> None:
                         )
                         mark_input(False, "ignored_mouse")
                 else:
+                    view = state.add_view
                     try:
-                        effect = _rename_key(state, key, poller.snapshot.sessions)
+                        if view == "host":
+                            effect = None
+                            if (host := _host_key(state, key)) is not None:
+                                config.add_host(host)
+                                _add_back(state)
+                                show_status(f"added host {host}")
+                        else:
+                            effect = _rename_key(state, key, poller.snapshot.sessions)
                     except SystemExit as error:
-                        diagnostics.error(error, handling="status", operation="rename_key", input_id=input_id)
+                        diagnostics.error(error, handling="status", operation="host_key" if view == "host" else "rename_key", input_id=input_id)
                         show_status(str(error))
                     else:
                         if effect:
@@ -4149,7 +4311,7 @@ def run(stdscr: curses.window) -> None:
                                 mark_input(dispatch(effect, input_id), "submit_effect")
                                 rebuild()
                                 continue
-                        elif state.add_view != "name":
+                        elif state.add_view != view:
                             curses.curs_set(0)
                             rebuild()
                             mark_input(True, "editor_closed")
@@ -4598,7 +4760,7 @@ def run(stdscr: curses.window) -> None:
                             _open_add(state, poller.snapshot)
                             decision = "open_add"
                         else:
-                            _add_back(state, poller.snapshot)
+                            _add_back(state)
                             decision = "activate_add_back"
                         sync_cursor()
                         rebuild()
@@ -4727,7 +4889,7 @@ def run(stdscr: curses.window) -> None:
                 continue
             if state.add_view == "search":
                 if key in (27, 3):
-                    _add_back(state, poller.snapshot)
+                    _add_back(state)
                     sync_cursor()
                     rebuild()
                     mark_input(True, "escape")
@@ -4737,7 +4899,7 @@ def run(stdscr: curses.window) -> None:
                     mark_input(True, "filter_edit")
                     continue
             if key in (27, 3) and state.add_view is not None:
-                _add_back(state, poller.snapshot)
+                _add_back(state)
                 sync_cursor()
                 rebuild()
                 mark_input(True, "escape")
@@ -4872,6 +5034,20 @@ def run(stdscr: curses.window) -> None:
                         _start_rename(state, entry.target)
                         sync_cursor()
                         mark_input(True, "open_rename")
+            elif key == ord(sidebar_keys["remove"]) and state.add_view == "location" and entries:
+                entry = entries[state.selected_index]
+                if entry.kind in ("location", "host_unavailable") and entry.host:
+                    confirmed = read_prompt(f"remove host {entry.host}? y/N").key_code == ord("y")
+                    rendered = None
+                    if confirmed:
+                        try:
+                            config.remove_host(entry.host)
+                        except SystemExit as error:
+                            diagnostics.error(error, handling="status", operation="remove_host", input_id=input_id)
+                            show_status(str(error))
+                        else:
+                            show_status(f"removed host {entry.host}")
+                    mark_input(True, "remove_host")
             elif key == ord(sidebar_keys["remove"]) and state.add_view is None and entries:
                 entry = entries[state.selected_index]
                 if entry.kind == "session" and entry.target:
@@ -4887,7 +5063,7 @@ def run(stdscr: curses.window) -> None:
                     if state.add_view is None:
                         _open_add(state, poller.snapshot)
                     else:
-                        _add_back(state, poller.snapshot)
+                        _add_back(state)
                     sync_cursor()
                     rebuild()
                     mark_input(True, "activate_add_button")
@@ -4906,6 +5082,14 @@ def run(stdscr: curses.window) -> None:
                     rebuild()
                     mark_input(True, "open_session_search")
                     continue
+                elif entry.kind == "add_host":
+                    _start_add_host(state)
+                    sync_cursor()
+                    rebuild()
+                    mark_input(True, "open_add_host")
+                    continue
+                elif entry.kind == "host_unavailable":
+                    show_status(f"{entry.label}; press {sidebar_keys['remove']} to remove")
                 elif entry.target:
                     if entry.status in RETRYING_STATUSES:
                         effect = Effect("show_reconnecting", target=entry.target, message=entry.status)

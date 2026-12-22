@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "letee"
-version = "0.3.1"
+version = "0.4.1"
 description = "Outer tmux cockpit for local and SSH tmux sessions"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
 authors = [{ name = "Julien Semaan" }]
-dependencies = ["agent-status"]
+dependencies = ["agent-status>=0.1.36", "tomlkit"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console :: Curses",
@@ -30,7 +30,7 @@ Repository = "https://github.com/julsemaan/letee"
 Issues = "https://github.com/julsemaan/letee/issues"
 
 [project.scripts]
-letee = "letee.__main__:run_cli"
+letee = "letee.entrypoint:run_cli"
 
 [dependency-groups]
 dev = [

@@ -2,17 +2,23 @@
 
 ## Requirement
 
-Letee discovers coding agents by reading JSON status files written by the `agent-status` plugin. The plugin is required for detection. Install it in every coding agent you want letee to discover.
+Letee discovers coding agents by reading JSON status files written by the `agent-status` plugin. The plugin is required for detection. Install it in every coding agent you want letee to discover, local or remote.
 
-The Claude Code and Codex plugin hooks run `python3` from PATH. Every machine running those agents, local or remote, needs Python 3.10 or newer on PATH plus the plugin. Letee's bundled Python is private, and installing the `agent-status` command alone isn't enough.
+The Claude Code and Codex plugin hooks run on the Python behind the `agent-status` command, which the letee install script provides. Without that command on PATH, they need `python3` 3.10 or newer.
 
 For a concise setup and discovery checklist, see the local [agent discovery guide](https://github.com/julsemaan/letee/blob/main/docs/agent-discovery.md). The rest of this file documents how discovered agents are displayed and controlled.
 
 ## Set up a supported agent
 
-### Claude Code
+On each machine with letee installed, run:
 
-Claude Code requires `python3` 3.10 or newer on PATH, on Linux or macOS.
+```sh
+letee agents install
+```
+
+It installs the plugin into every supported agent on PATH and is safe to re-run. Restart your agents afterwards. The sections below cover what each agent needs and the manual commands for machines without letee.
+
+### Claude Code
 
 ```sh
 claude plugin marketplace add julsemaan/agent-status
@@ -23,14 +29,12 @@ Start or restart Claude Code. The plugin uses hooks only. It does not add model 
 
 ### Codex
 
-Codex requires `python3` 3.10 or newer on PATH, on Linux or macOS.
-
 ```sh
 codex plugin marketplace add julsemaan/agent-status
 codex plugin add agent-status@agent-status
 ```
 
-Start Codex in a repository, open `/hooks`, and trust the agent-status hooks. The first prompt starts a detached sidecar that emits 20-second heartbeats.
+Start Codex in a repository, open `/hooks`, and trust the agent-status hooks. Codex asks again when an upgrade changes the hook command. The first prompt starts a detached sidecar that emits 20-second heartbeats.
 
 ### Pi
 
@@ -42,7 +46,7 @@ Run `/reload` or restart pi.
 
 ### OpenCode
 
-Add the agent-status plugin to `opencode.json`:
+Add the agent-status plugin to `~/.config/opencode/opencode.json`:
 
 ```json
 {

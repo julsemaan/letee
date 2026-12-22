@@ -37,7 +37,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.9"
           python-version: "3.14"
@@ -154,14 +154,14 @@ jobs:
           name: tmux-release-assets
           path: release-assets/
       - name: Create GitHub release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: v${{ needs.build.outputs.version }}
           target_commitish: ${{ github.event.pull_request.merge_commit_sha }}
           generate_release_notes: true
           body: |
-            This release bundles tmux 3.7c for letee's outer cockpit.
-            Upstream source: https://github.com/tmux/tmux-builds/releases/tag/v3.7c
+            This release bundles tmux next-3.9 (preview build 20261212-264e7494) for letee's outer cockpit.
+            Upstream source: https://github.com/tmux/tmux-builds/releases/tag/preview
           files: |
             dist/*
             release-assets/*

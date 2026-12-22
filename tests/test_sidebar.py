@@ -121,6 +121,20 @@ class RevisionTargetSynchronizationTest(OperationTestCase):
              patch.object(sidebar.cockpit, "attachment_failed", return_value=False):
             self.assertEqual(poller._sample((), 0).current_target, target)
 
+    def test_failed_cache_reconciliation_retries_same_revision(self):
+        poller = sidebar.AsyncStatusPoller(unittest.mock.Mock(snapshot=snapshot()), None)
+        self.addCleanup(poller.close)
+        poller._synchronize_pending = False
+        with patch.object(sidebar.config, "config_revision", return_value="rev"), \
+             patch.object(sidebar.operations, "reconcile_cache", side_effect=[OSError("tmux"), None]) as reconcile, \
+             patch.object(sidebar.cockpit, "status_snapshot", return_value=sidebar.cockpit.StatusSnapshot(None, None, None, True)), \
+             patch.object(sidebar.cockpit, "startup_deadline", return_value=None), \
+             patch.object(sidebar.cockpit, "attachment_failed", return_value=False):
+            poller._sample((), 0)
+            poller._sample((), 0)
+            poller._sample((), 0)
+        self.assertEqual(reconcile.call_count, 2)
+
     def test_blocked_query_leaves_tick_available_while_holding_sessions_lock(self):
         old = Target("local", "old")
         entered, release = threading.Event(), threading.Event()
@@ -1332,6 +1346,21 @@ class AutomaticSessionEffectTest(OperationTestCase):
         self.assertEqual((state.selected_target, state.filter_text, state.selected_index),
                          (selected, "selected", 2))
 
+    def test_stale_manual_addition_is_not_applied(self):
+        existing, target = Target("local", "existing"), Target("ssh", "new", "devbox")
+        for kind in ("add_switch", "create"):
+            with self.subTest(kind=kind):
+                state = SidebarState(favorites=[existing], creation_text="new", creation_host="devbox")
+                poller = unittest.mock.Mock()
+                applied = sidebar._apply_effect(sidebar.EffectResult(
+                    sidebar.Effect(kind, target), (existing,), stale_navigation=True,
+                ), state, poller, 5)
+                self.assertFalse(applied)
+                self.assertEqual(state.favorites, [existing])
+                self.assertEqual((state.creation_text, state.creation_host), ("new", "devbox"))
+                self.assertIsNone(state.pending_selection)
+                self.assertEqual(state.status, "")
+
     def test_queued_creation_rechecks_tracking_before_recreating(self):
         target = Target("local", "removed")
         effect = sidebar.Effect("ensure_created", target, automatic=True)
@@ -1702,6 +1731,7 @@ class ActiveSessionAvailabilityTest(OperationTestCase):
                               preparation=preparation):
                 options = {
                     "hook_pane": "%2", "pane_dead": "1", "pane_pid": "123",
+                    "window_name": "cockpit", cockpit.RIGHT_PANE_OPTION: "%2",
                     "pane_dead_status": exit_status, "pane_dead_signal": signal,
                     cockpit.CURRENT_TARGET_OPTION: target.format(),
                     cockpit.STARTUP_LAUNCH_OPTION: "launch",
@@ -1905,7 +1935,7 @@ class ActiveSessionAvailabilityTest(OperationTestCase):
                     cockpit._install_right_pane_reset("%1", "%2", "C-x")
                 hook = command.call_args.args[-1]
                 condition = re.search(
-                    r"if-shell -F '([^']+)' \{ set-option -F -t %2 @letee_attachment_failure_target", hook,
+                    r"if-shell -F '([^']+)' \{ set-option -F -t 'letee:cockpit\.\{right\}' @letee_attachment_failure_target", hook,
                 )[1]
                 options["pane_dead"] = "1"
                 failure = (new, "123") if expand(condition) == "1" else None
@@ -2317,7 +2347,11 @@ class ActiveSessionAvailabilityTest(OperationTestCase):
         respawns = [item.args for item in tmux_call.call_args_list if item.args[0] == "respawn-pane"]
         self.assertEqual(len(respawns), 2)
         self.assertIn("Switching session", respawns[0][4])
-        self.assertEqual(shlex.split(respawns[1][4])[:6], [sys.executable, "-m", "letee.attachment", target.format(), "--", "ssh"])
+        actual = shlex.split(respawns[1][respawns[1].index(';') - 1])
+        self.assertEqual(actual[:-1], [sys.executable, '-m', 'letee.attachment', target.format(), '--argv-file'])
+        path = Path(actual[-1])
+        self.addCleanup(path.unlink, missing_ok=True)
+        self.assertEqual(json.loads(path.read_text())[0], 'ssh')
         self.assertEqual(tmux_call.call_args.args, ("select-pane", "-t", "%2"))
 
     def test_absent_remote_preparation_timeout_keeps_existing_pane_until_success(self):
@@ -3510,7 +3544,7 @@ class AgentSidebarTest(OperationTestCase):
         _assert_deferred_switch(self, switch, pane.target, "id")
         self.assertEqual(
             switch.call_args.args[1](),
-            "env -u TMUX tmux -S /tmp/tmux select-window -t work:@1 \\; select-pane -t %2 \\; attach-session -t work",
+            "env -u TMUX tmux -S /tmp/tmux -T clipboard select-window -t work:@1 \\; select-pane -t %2 \\; attach-session -t work",
         )
         self.assertEqual(state.status, "")
         self.assertIsNone(state.status_deadline)
@@ -3528,7 +3562,7 @@ class AgentSidebarTest(OperationTestCase):
             attach, pane_attach = (call.args[1]() for call in switch.call_args_list)
 
         self.assertIn(f"tmux -L letee.inner -T clipboard new-session -A -s work \\; source-file {source}", attach)
-        self.assertIn(f"tmux -S /tmp/tmux source-file {source} \\; select-window -t work:@1", pane_attach)
+        self.assertIn(f"tmux -S /tmp/tmux -T clipboard source-file {source} \\; select-window -t work:@1", pane_attach)
 
     def test_kill_agent_refreshes_discovery_without_changing_favorites(self):
         target = Target("local", "work")
@@ -3753,7 +3787,7 @@ class AddFlowTest(OperationTestCase):
             "bare": SourceSnapshot(False, (), frozenset()),
             "notmux": SourceSnapshot(False, (), frozenset(), "bash: tmux: command not found"),
         })
-        labels = [entry.label for entry in sidebar._add_entries("location", "", snapshot, []) if entry.kind == "unavailable"]
+        labels = [entry.label for entry in sidebar._add_entries("location", "", snapshot, []) if entry.kind == "host_unavailable"]
         self.assertEqual(labels, ["auth: auth failed", "slow: timed out", "odd: boom", "bare: unavailable", "notmux: tmux missing"])
 
     def test_add_title_renders_back_and_returns_hit_column(self):
@@ -3893,7 +3927,7 @@ class AddFlowTest(OperationTestCase):
         entries = sidebar._add_entries("location", "", data, [])
         self.assertEqual(
             [(entry.label, entry.host) for entry in entries],
-            [("Select a location", None), ("localhost", ""), ("dev", "dev")],
+            [("Select a location", None), ("localhost", ""), ("dev", "dev"), ("add host", None)],
         )
 
     def test_location_picker_uses_icons_and_location_colors(self):
@@ -3908,11 +3942,52 @@ class AddFlowTest(OperationTestCase):
             self.assertEqual(_entry_attr(local, False), 11)
             self.assertEqual(_entry_attr(remote, False), 22)
 
-    def test_unavailable_locations_are_disabled_and_empty_state_is_useful(self):
+    def test_unavailable_remote_is_selectable_but_unavailable_localhost_is_not(self):
         data = snapshot(local_available=False, remotes={"dev": source("ssh", host="dev", available=False)})
         entries = sidebar._add_entries("location", "", data, [])
-        self.assertFalse(sidebar._selectable(entries))
+        self.assertEqual(
+            [(entries[index].kind, entries[index].host) for index in sidebar._selectable(entries)],
+            [("host_unavailable", "dev"), ("add_host", None)],
+        )
+        self.assertEqual(entries[1].kind, "unavailable")
         self.assertTrue(any("No available locations" in entry.label for entry in entries))
+
+    def test_add_host_and_unavailable_host_rows_render_and_hit_test(self):
+        data = snapshot(remotes={"dev": source("ssh", host="dev", available=False, error="Permission denied")})
+        entries = sidebar._add_entries("location", "", data, [])
+        self.assertEqual(
+            [(entry.label, entry.kind) for entry in entries],
+            [("Select a location", "section"), ("localhost", "location"), ("dev: auth failed", "host_unavailable"), ("add host", "add_host")],
+        )
+        self.assertFalse(any(entry.kind == "hint" for entry in entries))
+        with patch("letee.sidebar._ascii", return_value=False), patch.dict(
+            "letee.sidebar._COLOR", {"create": 4, "unavailable": 5}, clear=True
+        ):
+            self.assertEqual(_entry_lines(entries[3], True, set(), None, 40), ["› ＋ add host"])
+            self.assertEqual(_entry_lines(entries[2], False, set(), None, 40), ["  ⚠ dev: auth failed"])
+            self.assertEqual(_entry_attr(entries[3], False), 4 | curses.A_BOLD)
+            self.assertEqual(_entry_attr(entries[2], False), 5)
+        with patch("letee.sidebar._ascii", return_value=True):
+            self.assertEqual(_entry_lines(entries[3], False, set(), None, 40), ["  + add host"])
+        for row, index in ((2, 1), (3, 2), (4, 3), (1, None)):
+            with self.subTest(row=row):
+                self.assertEqual(sidebar._entry_at_row(entries, 1, row, 14, 1, top=1), index)
+
+    def test_location_view_draws_add_host_row_and_remove_hint(self):
+        data = snapshot(remotes={"dev": source("ssh", host="dev")})
+        entries = sidebar._add_entries("location", "", data, [])
+        screen = FakeScreen(size=(10, 40))
+
+        with patch("letee.sidebar._ascii", return_value=True):
+            sidebar._draw(screen, entries, 2, "", "", adding=True)
+
+        rows = [row_text(screen, row) for row in range(10)]
+        self.assertIn("+ add host", rows)
+        self.assertEqual(rows[9], "Enter select  r remove host  Esc back")
+        screen = FakeScreen(size=(10, 40))
+        with patch("letee.sidebar._ascii", return_value=True):
+            sidebar._draw(screen, entries, 1, "", "", adding=True)
+        self.assertEqual(row_text(screen, 9), "Enter select  Esc back")
 
     def test_search_lists_all_discovered_sessions_on_chosen_host(self):
         tracked = Target("local", "work")
@@ -4008,15 +4083,16 @@ class AddFlowTest(OperationTestCase):
         self.assertTrue(_entry_attr(empty, False) & curses.A_DIM)
         self.assertEqual(_entry_lines(empty, False, set(), None, 40), ["    No sessions"])
 
-    def test_open_add_uses_search_for_one_location_and_picker_for_many(self):
+    def test_open_add_always_uses_location_picker(self):
         single = SidebarState(focused_region="agents")
 
         sidebar._open_add(single, snapshot(local=("work",)))
 
         self.assertEqual(
             (single.add_view, single.creation_host, single.focused_region),
-            ("search", "", "sessions"),
+            ("location", None, "sessions"),
         )
+        sidebar._select_location(single, "")
 
         data = snapshot(local=("work",), remotes={"dev": source("ssh", host="dev")})
         multiple = SidebarState()
@@ -4034,11 +4110,33 @@ class AddFlowTest(OperationTestCase):
             ("search", "dev"),
         )
 
-        sidebar._add_back(multiple, data)
+        sidebar._add_back(multiple)
         self.assertEqual(multiple.add_view, "location")
 
-        sidebar._add_back(single, snapshot(local=("work",)))
+        sidebar._add_back(single)
+        self.assertEqual(single.add_view, "location")
+        sidebar._add_back(single)
         self.assertIsNone(single.add_view)
+
+    def test_add_host_view_goes_back_to_location_picker(self):
+        state = SidebarState(add_view="location")
+
+        sidebar._start_add_host(state)
+        state.creation_text = "dev"
+        state.focused_region = "agents"
+        self.assertEqual(state.add_view, "host")
+        sidebar._add_back(state)
+
+        self.assertEqual((state.add_view, state.creation_text), ("location", ""))
+        self.assertEqual(state.focused_region, "sessions")
+
+    def test_rename_back_still_closes_the_add_flow(self):
+        state = SidebarState()
+        sidebar._start_rename(state, Target("local", "work"))
+
+        sidebar._add_back(state)
+
+        self.assertIsNone(state.add_view)
 
     def test_search_typing_allows_existing_names_and_reports_invalid_names(self):
         data = snapshot(remotes={"dev": source("ssh", ("work",), host="dev")})
@@ -4075,7 +4173,6 @@ class AddFlowTest(OperationTestCase):
         self.assertEqual((state.status, state.status_region, state.status_deadline), ("", "sessions", None))
 
     def test_back_navigation_clears_warning_and_deadline(self):
-        data = snapshot(local=("work",), remotes={"dev": source("ssh", host="dev")})
         state = SidebarState(
             add_view="search",
             creation_host="dev",
@@ -4085,7 +4182,7 @@ class AddFlowTest(OperationTestCase):
             status_deadline=123.0,
         )
 
-        sidebar._add_back(state, data)
+        sidebar._add_back(state)
 
         self.assertEqual((state.add_view, state.filter_text), ("location", ""))
         self.assertEqual((state.status, state.status_region, state.status_deadline), ("", "sessions", None))
@@ -4174,15 +4271,15 @@ class AddMouseTest(OperationTestCase):
             (0, 39, 0, 0, curses.BUTTON1_RELEASED),
         ]
 
-    def test_click_back_from_single_location_search_returns_to_sessions(self):
+    def test_click_back_from_single_location_search_returns_to_location(self):
         add_back, curs_set = self._run_mouse(
-            [curses.KEY_F11, curses.KEY_MOUSE, curses.KEY_MOUSE, STOP],
+            [curses.KEY_F11, curses.KEY_ENTER, curses.KEY_MOUSE, curses.KEY_MOUSE, STOP],
             snapshot(),
             self._click_events(),
         )
 
         add_back.assert_called_once()
-        self.assertIsNone(add_back.call_args.args[0].add_view)
+        self.assertEqual(add_back.call_args.args[0].add_view, "location")
         self.assertEqual(curs_set.call_args, call(0))
 
     def test_click_back_from_search_returns_to_location_with_multiple_locations(self):
@@ -4219,13 +4316,44 @@ class AddMouseTest(OperationTestCase):
 
     def test_up_selects_back_when_search_has_no_sessions(self):
         add_back, _ = self._run_mouse(
-            [curses.KEY_F11, curses.KEY_UP, curses.KEY_ENTER, STOP],
+            [curses.KEY_F11, curses.KEY_ENTER, curses.KEY_UP, curses.KEY_ENTER, STOP],
             snapshot(),
             [],
         )
 
         add_back.assert_called_once()
-        self.assertIsNone(add_back.call_args.args[0].add_view)
+        self.assertEqual(add_back.call_args.args[0].add_view, "location")
+
+
+class HostsWatcherTest(OperationTestCase):
+    def test_reports_host_edits_and_ignores_unrelated_edits(self):
+        cfg, _ = config.ensure_config()
+        watcher = sidebar._HostsWatcher()
+        self.assertEqual(watcher.hosts, ())
+        self.assertIsNone(watcher.changed_hosts())
+
+        config.add_host("dev")
+        self.assertEqual(watcher.changed_hosts(), ("dev",))
+        self.assertIsNone(watcher.changed_hosts())
+
+        cfg.write_text(cfg.read_text().replace('prefix = "C-s"', 'prefix = "C-a"'))
+        self.assertIsNone(watcher.changed_hosts())
+        self.assertEqual(watcher.hosts, ("dev",))
+
+    def test_invalid_config_raises_once_and_keeps_hosts(self):
+        cfg, _ = config.ensure_config()
+        config.add_host("dev")
+        watcher = sidebar._HostsWatcher()
+        valid = cfg.read_text()
+
+        cfg.write_text("hosts = [\n")
+        with self.assertRaises(SystemExit):
+            watcher.changed_hosts()
+        self.assertIsNone(watcher.changed_hosts())
+        self.assertEqual(watcher.hosts, ("dev",))
+
+        cfg.write_text(valid.replace('["dev"]', '["dev", "prod"]'))
+        self.assertEqual(watcher.changed_hosts(), ("dev", "prod"))
 
 
 class AddRunLoopTest(OperationTestCase):
@@ -4239,6 +4367,7 @@ class AddRunLoopTest(OperationTestCase):
             pane_active=True,
         )
         poller.tick.return_value = False
+        self.poller = poller
         patches = [
             patch("letee.sidebar.AsyncStatusPoller", return_value=poller),
             patch("letee.sidebar.DiscoveryPoller"),
@@ -4260,6 +4389,99 @@ class AddRunLoopTest(OperationTestCase):
                 item.stop()
         return screen
 
+    @staticmethod
+    def _text(screen):
+        return " ".join(str(item[3]) for item in screen.calls if item[0] == "addnstr")
+
+    def test_add_host_row_opens_input_and_enter_writes_config(self):
+        screen = self._run_add_flow(
+            [curses.KEY_F11, curses.KEY_DOWN, curses.KEY_ENTER, *map(ord, "dev"), curses.KEY_ENTER, STOP],
+            snapshot(local=("work",)),
+        )
+
+        self.assertEqual(config.load_hosts(), ["dev"])
+        text = self._text(screen)
+        self.assertIn("letee / Add host", text)
+        self.assertIn("added host dev", text)
+
+    def test_add_host_accepts_user_at_host(self):
+        self._run_add_flow(
+            [curses.KEY_F11, curses.KEY_DOWN, curses.KEY_ENTER, *map(ord, "julien@dev"), curses.KEY_ENTER, STOP],
+            snapshot(local=("work",)),
+        )
+
+        self.assertEqual(config.load_hosts(), ["julien@dev"])
+
+    def test_invalid_or_duplicate_host_keeps_input_open_with_status(self):
+        config.ensure_config()
+        config.add_host("dev")
+        for typed, message in (("bad host", "Invalid host"), ("dev", "Host already configured: dev")):
+            with self.subTest(typed=typed):
+                screen = self._run_add_flow(
+                    [curses.KEY_F11, curses.KEY_DOWN, curses.KEY_ENTER, *map(ord, typed), curses.KEY_ENTER, STOP],
+                    snapshot(local=("work",)),
+                )
+
+                self.assertEqual(config.load_hosts(), ["dev"])
+                last_frame = screen.calls[max(i for i, item in enumerate(screen.calls) if item[0] == "erase"):]
+                frame_text = " ".join(str(item[3]) for item in last_frame if item[0] == "addnstr")
+                self.assertIn("letee / Add host", frame_text)
+                self.assertIn(message, frame_text)
+
+    def test_remove_key_confirms_before_removing_remote_host(self):
+        for available in (True, False):
+            for answer, remaining in ((ord("y"), []), (ord("n"), ["dev"])):
+                with self.subTest(available=available, answer=chr(answer)):
+                    config.ensure_config()
+                    if not config.load_hosts():
+                        config.add_host("dev")
+                    screen = self._run_add_flow(
+                        [curses.KEY_F11, curses.KEY_DOWN, ord("r"), answer, STOP],
+                        snapshot(local=("work",), remotes={"dev": source("ssh", host="dev", available=available)}),
+                    )
+
+                    self.assertEqual(config.load_hosts(), remaining)
+                    text = self._text(screen)
+                    self.assertIn("remove host dev? y/N", text)
+                    self.assertEqual("removed host dev" in text, not remaining)
+
+    def test_remove_key_ignores_localhost_row(self):
+        screen = self._run_add_flow([curses.KEY_F11, ord("r"), STOP], snapshot(local=("work",)))
+
+        self.assertNotIn("remove host", self._text(screen))
+
+    def test_enter_on_unavailable_remote_shows_its_reason(self):
+        screen = self._run_add_flow(
+            [curses.KEY_F11, curses.KEY_DOWN, curses.KEY_ENTER, STOP],
+            snapshot(remotes={"dev": source("ssh", host="dev", available=False, error="Permission denied")}),
+        )
+
+        self.assertIn("dev: auth failed; press r to remove", self._text(screen))
+
+    def test_config_host_edit_is_sent_to_the_status_worker(self):
+        watcher = unittest.mock.Mock(hosts=())
+        watcher.changed_hosts.side_effect = [("dev",)] + [None] * 20
+        with patch("letee.sidebar._HostsWatcher", return_value=watcher):
+            self._run_add_flow([-1, -1, STOP], snapshot())
+
+        self.poller.set_hosts.assert_called_once_with(("dev",))
+
+    def test_invalid_config_shows_status_and_keeps_hosts(self):
+        cases = (
+            (SystemExit("Invalid config TOML x"), "Invalid config TOML x"),
+            (PermissionError(13, "Permission denied"), "Permission denied"),
+            (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), "can't decode byte 0xff"),
+        )
+        for error, message in cases:
+            with self.subTest(error=type(error).__name__):
+                watcher = unittest.mock.Mock(hosts=("dev",))
+                watcher.changed_hosts.side_effect = [error] + [None] * 20
+                with patch("letee.sidebar._HostsWatcher", return_value=watcher):
+                    screen = self._run_add_flow([-1, -1, STOP], snapshot())
+
+                self.poller.set_hosts.assert_not_called()
+                self.assertIn(message, self._text(screen))
+
     def test_typed_name_then_enter_creates_and_tracks(self):
         with (
             patch("letee.sidebar.sessions.create") as create,
@@ -4268,7 +4490,7 @@ class AddRunLoopTest(OperationTestCase):
             patch("letee.sidebar.cockpit.switch"),
         ):
             self._run_add_flow(
-                [curses.KEY_F11, *map(ord, "new"), curses.KEY_ENTER, STOP],
+                [curses.KEY_F11, curses.KEY_ENTER, *map(ord, "new"), curses.KEY_ENTER, STOP],
                 snapshot(local=("existing",)),
             )
 
@@ -4283,7 +4505,7 @@ class AddRunLoopTest(OperationTestCase):
             patch("letee.sidebar.cockpit.switch") as switch,
         ):
             self._run_add_flow(
-                [curses.KEY_F11, *map(ord, "existing"), curses.KEY_ENTER, STOP],
+                [curses.KEY_F11, curses.KEY_ENTER, *map(ord, "existing"), curses.KEY_ENTER, STOP],
                 snapshot(local=("existing",)),
             )
             attach_command.assert_not_called()
@@ -4303,7 +4525,7 @@ class AddRunLoopTest(OperationTestCase):
             patch("letee.sidebar.cockpit.switch") as switch,
         ):
             self._run_add_flow(
-                [curses.KEY_F11, *map(ord, "existing"), curses.KEY_ENTER, STOP],
+                [curses.KEY_F11, curses.KEY_ENTER, *map(ord, "existing"), curses.KEY_ENTER, STOP],
                 snapshot(local=("existing",)),
                 favorites=[target],
             )
@@ -4353,6 +4575,7 @@ class AddRunLoopTest(OperationTestCase):
             self._run_add_flow(
                 [
                     curses.KEY_F11,
+                    curses.KEY_ENTER,
                     curses.KEY_F7,
                     *map(ord, "new"),
                     curses.KEY_ENTER,
@@ -4376,7 +4599,7 @@ class AddRunLoopTest(OperationTestCase):
             patch.object(sidebar, "_draw", side_effect=draw),
         ):
             self._run_add_flow(
-                [curses.KEY_F11, *map(ord, name), ord("k"), STOP],
+                [curses.KEY_F11, curses.KEY_ENTER, *map(ord, name), ord("k"), STOP],
                 snapshot(local=(name,)),
             )
 
@@ -4390,7 +4613,7 @@ class AddRunLoopTest(OperationTestCase):
             patch("letee.sidebar.cockpit.switch"),
         ):
             self._run_add_flow(
-                [curses.KEY_F11, *map(ord, "new"), curses.KEY_MOUSE, STOP],
+                [curses.KEY_F11, curses.KEY_ENTER, *map(ord, "new"), curses.KEY_MOUSE, STOP],
                 snapshot(local=("existing",)),
                 getmouse=[(0, 4, 3, 0, curses.BUTTON1_CLICKED)],
             )
@@ -4401,7 +4624,7 @@ class AddRunLoopTest(OperationTestCase):
         cases = (
             (
                 "create",
-                [curses.KEY_F11, *map(ord, "new"), curses.KEY_ENTER, STOP],
+                [curses.KEY_F11, curses.KEY_ENTER, *map(ord, "new"), curses.KEY_ENTER, STOP],
                 snapshot(local=("existing",)),
                 (),
                 sidebar.EffectResult(Effect("create", Target("local", "new")), ()),
@@ -4409,7 +4632,7 @@ class AddRunLoopTest(OperationTestCase):
             ),
             (
                 "add-switch",
-                [curses.KEY_F11, curses.KEY_ENTER, STOP],
+                [curses.KEY_F11, curses.KEY_ENTER, curses.KEY_ENTER, STOP],
                 snapshot(local=("existing",)),
                 (),
                 sidebar.EffectResult(
@@ -5178,9 +5401,9 @@ class SidebarStateTest(OperationTestCase):
             _execute(Effect("create", target=target), state, poller, 5)
 
         self.assertEqual(state.status, "create failed")
-        sidebar._add_back(state, snapshot(local_available=False, remotes={"dev": source("ssh", host="dev")}))
+        sidebar._add_back(state)
 
-        self.assertIsNone(state.add_view)
+        self.assertEqual(state.add_view, "location")
         self.assertEqual((state.status, state.status_region, state.status_deadline), ("", "sessions", None))
 
     def test_add_switch_error_does_not_leak_when_backing_out_of_add_flow(self):
@@ -5195,9 +5418,9 @@ class SidebarStateTest(OperationTestCase):
             _execute(Effect("add_switch", target=target), state, poller, 5)
 
         self.assertEqual(state.status, "add failed")
-        sidebar._add_back(state, snapshot())
+        sidebar._add_back(state)
 
-        self.assertIsNone(state.add_view)
+        self.assertEqual(state.add_view, "location")
         self.assertEqual((state.status, state.status_region, state.status_deadline), ("", "sessions", None))
 
     def test_pane_timeout_status_includes_action_and_session_target(self):
@@ -5424,6 +5647,152 @@ class AsyncSidebarWorkTest(OperationTestCase):
         )
 
         self.assertEqual(state.favorites, [newer])
+
+    def test_remote_recovery_does_not_block_local_navigation(self):
+        started, release = threading.Event(), threading.Event()
+        remote = Effect("switch", Target("ssh", "work", "dev"))
+        local = Effect("switch", Target("local", "other"))
+        def perform(effect, favorites):
+            if effect.target.kind == "ssh":
+                started.set()
+                release.wait(2)
+            return sidebar.EffectResult(effect, favorites)
+        runner = sidebar.EffectRunner()
+        try:
+            with patch.object(sidebar.operations.config, "load_session_restore", return_value=True), \
+                 patch("letee.sidebar._perform_effect", side_effect=perform):
+                self.assertTrue(runner.submit(remote, ()))
+                self.assertTrue(started.wait(1))
+                self.assertFalse(runner.submit(remote, ()))
+                self.assertTrue(runner.submit(local, ()))
+                deadline = time.monotonic() + 1
+                result = None
+                while result is None and time.monotonic() < deadline:
+                    result = runner.poll()
+                    time.sleep(0.001)
+                self.assertEqual(result.effect, local)
+                self.assertTrue(runner.submit(remote, ()))
+                release.set()
+                deadline = time.monotonic() + 2
+                results = []
+                while len(results) < 2 and time.monotonic() < deadline:
+                    if (result := runner.poll()) is not None:
+                        results.append(result)
+                    time.sleep(0.001)
+                # The superseded recovery still reports back, but as stale navigation.
+                self.assertEqual([result.effect.target for result in results], [remote.target] * 2)
+                self.assertEqual(
+                    sorted(result.effect.navigation_current() for result in results), [False, True]
+                )
+        finally:
+            release.set()
+            runner.close()
+
+    @patch.object(sidebar, "load_timing", return_value=config.Timing())
+    def test_superseded_remote_recovery_clears_reconciler_pending(self, _load_timing):
+        target = Target("ssh", "work", "dev")
+        data = snapshot(remotes={"dev": source("ssh", host="dev")})
+        release = threading.Event()
+        def perform(effect, favorites):
+            if effect.target == target:
+                release.wait(2)
+            return sidebar.EffectResult(effect, favorites)
+        reconciler = sidebar.SessionReconciler()
+        runner = sidebar.EffectRunner()
+
+        def submit(effect):
+            return runner.submit(effect, (target,))
+
+        try:
+            with patch.object(sidebar.operations.config, "load_session_restore", return_value=True), \
+                 patch("letee.sidebar._perform_effect", side_effect=perform):
+                reconciler.reconcile((target,), target, data, submit, 0)
+                self.assertIn(target, reconciler._pending)
+                self.assertTrue(submit(Effect("switch", Target("local", "other"))))
+                self.assertTrue(submit(Effect("switch", target)))
+                release.set()
+                deadline = time.monotonic() + 2
+                results = []
+                while len(results) < 3 and time.monotonic() < deadline:
+                    if (result := runner.poll()) is not None:
+                        results.append(result)
+                    time.sleep(0.001)
+                self.assertEqual(len(results), 3)
+                for result in results:
+                    reconciler.observe(result)
+                self.assertNotIn(target, reconciler._pending)
+                resubmit = unittest.mock.Mock(return_value=True)
+                reconciler.reconcile((target,), target, data, resubmit, time.monotonic() + 1000)
+                self.assertEqual(resubmit.call_args.args[0].kind, "switch")
+                self.assertTrue(resubmit.call_args.args[0].automatic)
+        finally:
+            release.set()
+            runner.close()
+
+    def test_manual_switch_waits_for_background_remote_restore(self):
+        target = Target("ssh", "work", "dev")
+        prepare = Effect("ensure_created", target, automatic=True)
+        switch = Effect("switch", target)
+        gates = {kind: (threading.Event(), threading.Event()) for kind in ("ensure_created", "switch")}
+        performed = []
+        def perform(effect, favorites):
+            performed.append(effect.kind)
+            started, release = gates[effect.kind]
+            started.set()
+            release.wait(2)
+            return sidebar.EffectResult(effect, favorites)
+        def wait_result():
+            deadline = time.monotonic() + 2
+            result = None
+            while result is None and time.monotonic() < deadline:
+                result = runner.poll()
+                time.sleep(0.001)
+            return result
+        runner = sidebar.EffectRunner()
+        try:
+            with patch.object(sidebar.operations.config, "load_session_restore", return_value=True), \
+                 patch("letee.sidebar._perform_effect", side_effect=perform):
+                self.assertTrue(runner.submit(prepare, ()))
+                self.assertTrue(gates["ensure_created"][0].wait(1))
+                self.assertTrue(runner.submit(switch, ()))
+                self.assertFalse(runner.submit(switch, ()))
+                gates["ensure_created"][1].set()
+                self.assertEqual(wait_result().effect, prepare)
+                self.assertTrue(gates["switch"][0].wait(1))
+                self.assertFalse(runner.submit(switch, ()))
+                gates["switch"][1].set()
+                result = wait_result()
+                self.assertEqual(result.effect, switch)
+                self.assertTrue(result.effect.navigation_current())
+                self.assertEqual(performed, ["ensure_created", "switch"])
+        finally:
+            for _, release in gates.values():
+                release.set()
+            runner.close()
+
+    def test_rejected_switch_does_not_invalidate_accepted_create(self):
+        release = threading.Event()
+        create = Effect("create", Target("local", "new"))
+        current = []
+        def perform(effect, favorites):
+            release.wait(2)
+            current.append(effect.navigation_current())
+            return sidebar.EffectResult(effect, favorites, stale_navigation=not current[-1])
+        runner = sidebar.EffectRunner()
+        try:
+            with patch("letee.sidebar._perform_effect", side_effect=perform):
+                self.assertTrue(runner.submit(create, ()))
+                self.assertFalse(runner.submit(Effect("switch", Target("local", "other")), ()))
+                release.set()
+                deadline = time.monotonic() + 2
+                while (result := runner.poll()) is None and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                self.assertEqual(result.effect.kind, "create")
+                self.assertFalse(result.stale_navigation)
+                self.assertEqual(current, [True])
+        finally:
+            release.set()
+            runner.close()
 
     def test_effect_runner_submit_does_not_wait_for_action(self):
         started = threading.Event()
@@ -7179,7 +7548,7 @@ class SidebarDrawTest(OperationTestCase):
         self.assertTrue(any(call.kwargs["add_button_selected"] for call in add_draws))
 
     def test_down_from_selected_back_returns_to_first_add_entry(self):
-        screen = FakeScreen([curses.KEY_F11, curses.KEY_UP, curses.KEY_DOWN, STOP])
+        screen = FakeScreen([curses.KEY_F11, curses.KEY_ENTER, curses.KEY_UP, curses.KEY_DOWN, STOP])
 
         with (
             patch("letee.sidebar.curses.curs_set"),
@@ -8117,8 +8486,9 @@ class SidebarDrawTest(OperationTestCase):
             run(screen)
 
         text = [call[3] for call in screen.calls if call[0] == "addnstr"]
-        self.assertTrue(any("Add session" in line for line in text))
-        self.assertEqual(curs_set.call_args_list, [call(0), call(1)])
+        self.assertTrue(any("Select a location" in line for line in text))
+        # The location picker takes no typed text, so the cursor stays hidden.
+        self.assertNotIn(call(1), curs_set.call_args_list)
 
     def test_synthesized_short_click_switches_session(self):
         entries = [
@@ -8327,11 +8697,10 @@ class SidebarDrawTest(OperationTestCase):
             ("search", ""),
         )
 
-    def test_search_back_returns_to_location_for_multiple_locations(self):
+    def test_search_back_returns_to_location(self):
         state = SidebarState(add_view="search", creation_host="dev", filter_text="draft")
-        data = snapshot(remotes={"dev": source("ssh", host="dev")})
 
-        sidebar._add_back(state, data)
+        sidebar._add_back(state)
 
         self.assertEqual(state.add_view, "location")
         self.assertIsNone(state.creation_host)
@@ -9147,7 +9516,7 @@ class SidebarBurstInputTest(OperationTestCase):
 
     def test_rapid_add_existing_navigation_applies_every_key_in_order(self):
         _, _, draws, _ = self._run(
-            [curses.KEY_F11, curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_F7, STOP],
+            [curses.KEY_F11, curses.KEY_ENTER, curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_F7, STOP],
             snapshot(local=("one", "two", "three")),
         )
 
@@ -9156,7 +9525,7 @@ class SidebarBurstInputTest(OperationTestCase):
 
     def test_rapid_search_entry_preserves_every_character(self):
         screen = FakeScreen(
-            [curses.KEY_F11, *map(ord, "session"), getattr(curses, "KEY_RESIZE", 410), STOP],
+            [curses.KEY_F11, curses.KEY_ENTER, *map(ord, "session"), getattr(curses, "KEY_RESIZE", 410), STOP],
             size=(12, 40),
         )
         entered = []

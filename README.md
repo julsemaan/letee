@@ -23,8 +23,6 @@ Install letee on every machine where letee runs sessions, local or remote. Letee
 
 If you want to connect to machines remotely, you need OpenSSH (or SSH equivalent on your machine)
 
-Claude Code and Codex agent discovery needs Python 3.10 or newer on PATH on every machine running those agents, local or remote. Letee's bundled Python is private, so installing it doesn't cover this. See [agent discovery](docs/agent-discovery.md).
-
 ## Install and launch
 
 If you installed letee with pip or `uv tool install` before, uninstall it first (`pip uninstall letee agent-status` or `uv tool uninstall letee`). The script won't replace commands it didn't install.
@@ -43,6 +41,14 @@ letee
 ```
 
 Run the same install command on each remote host you connect to. To upgrade, run the same commands again.
+
+To install the current contents of a remote branch:
+
+```sh
+curl -LsSf https://raw.githubusercontent.com/julsemaan/letee/main/install.sh | sh -s -- --branch tmux-preview-plus-image-paste
+```
+
+Run the normal install command without `--branch` to return to the latest release. Branch selection is not saved. `--branch` cannot be combined with `LETEE_VERSION` or `--uninstall`.
 
 To uninstall:
 
@@ -73,9 +79,21 @@ After a reboot or a crash of `letee.inner`, letee brings its sessions back with 
 1. Use your mouse and click "+ add" or use the keyboard equivalent:
   1. Press `C-s +`, type a session name, and press `Enter`. Letee searches every discovered session on the chosen host, including tracked sessions. Pressing `Enter` on a tracked match switches to it, an untracked match tracks and opens it, and a free name creates and tracks it.
 
+## Paste a clipboard image
+
+With the [clipboard integration](https://github.com/julsemaan/letee/blob/main/docs/configuration.md#remote-image-paste)
+installed, copy an image on your laptop and run `letee paste-image` in a local or
+remote Letee pane. It saves the image and prints its path. Pi and Docker are not required.
+
 ## Configure agent discovery
 
-Use the [local agent discovery guide](https://github.com/julsemaan/letee/blob/main/docs/agent-discovery.md) to install agent-status for Claude Code, Codex, Pi, or OpenCode. It also explains where letee reads status files and how it matches agents to tmux panes.
+Install the agent-status plugin into every supported coding agent on PATH (Claude Code, Codex, Pi, and OpenCode):
+
+```sh
+letee agents install
+```
+
+Run it on each machine where your agents run, then restart them. In Codex, open `/hooks` and trust the agent-status hooks. The [agent discovery guide](https://github.com/julsemaan/letee/blob/main/docs/agent-discovery.md) has the manual steps for machines without letee. It also explains where letee reads status files and how it matches agents to tmux panes.
 
 ## Open the Agents view and jump to an agent
 
@@ -105,7 +123,7 @@ For keyboard enthusiasts, these are the default keys.
 
 ### Add session
 
-`C-s +` opens the Add session screen. With one location available it opens the session search directly, otherwise pick a location first. Typing searches every discovered session on that host, including tracked sessions. Press `Enter` on a tracked match to switch to it, an untracked match to track and open it, or the `＋` row to create and track a new session.
+`C-s +` opens the Add session screen. Pick a location first, or choose `add host` to add an SSH alias or `user@host` without restarting. Typing searches every discovered session on that host, including tracked sessions. Press `Enter` on a tracked match to switch to it, an untracked match to track and open it, or the `＋` row to create and track a new session.
 
 ### Open selection
 

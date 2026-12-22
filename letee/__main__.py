@@ -9,9 +9,10 @@ import stat
 import subprocess
 import sys
 
-from . import __version__, config, cockpit, diagnostics, operations, resurrect, sessions, tmux
+from . import __version__, agents, config, cockpit, diagnostics, open_file, operations, resurrect, sessions, tmux
 from .config import ensure_config
 from .discovery import discover
+from .entrypoint import run_warm
 from .names import (
     DEFAULT_SERVER,
     Target,
@@ -30,9 +31,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("cockpit", help="launch or attach cockpit")
     sub.add_parser("version", help="show letee version")
+    sub.add_parser("paste-image", help="save the laptop clipboard image and print its path")
+    open_file.add_arguments(sub.add_parser("open-file", help="open a file link in this window's Neovim"))
     sub.add_parser("sidebar", help=argparse.SUPPRESS)
     sub.add_parser("finder", help=argparse.SUPPRESS)
     sub.add_parser("tmux-path", help=argparse.SUPPRESS)
+    paste = sub.add_parser("paste-bridge", help=argparse.SUPPRESS)
+    paste_sub = paste.add_subparsers(dest="paste_action", required=True)
+    paste_prepare = paste_sub.add_parser("prepare")
+    paste_prepare.add_argument("key")
+    paste_prepare.add_argument("tmux_base_json")
+    paste_attach = paste_sub.add_parser("attach")
+    paste_attach.add_argument("session")
+    paste_attach.add_argument("tmux_base_json")
+    paste_attach.add_argument("attach_command")
     resurrect_parser = sub.add_parser("resurrect", help=argparse.SUPPRESS)
     resurrect_parser.add_argument("action", choices=("restore", "save", "forget"))
     resurrect_parser.add_argument("--no-pane-contents", action="store_true")
@@ -78,6 +90,10 @@ def build_parser() -> argparse.ArgumentParser:
     ssh = create_sub.add_parser("ssh", help="create remote tmux session")
     ssh.add_argument("host")
     ssh.add_argument("session")
+
+    agents_parser = sub.add_parser("agents", help="manage coding agent integrations")
+    agents_sub = agents_parser.add_subparsers(dest="agents_action", required=True)
+    agents_sub.add_parser("install", help="install the agent-status plugin into coding agents on PATH")
     return parser
 
 
@@ -222,16 +238,39 @@ def _tmux_arguments(argv: list[str]) -> list[str] | None:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if (status := run_warm(argv)) is not None:
+        return status
     if (tmux_args := _tmux_arguments(argv)) is not None:
         executable = tmux.tmux_executable()
         diagnostics.flush()
         os.execvpe(executable, [executable, *tmux_args], sessions.bundle_env())
     args = build_parser().parse_args(argv)
+    if args.command == "open-file":
+        return open_file.dispatch(args, tmux=tmux.tmux_executable())
+    if args.command == "paste-image":
+        from . import clipboard
+        try:
+            return clipboard.paste_image()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"letee: image paste failed: {error}", file=sys.stderr)
+            return 1
+    if args.command == "paste-bridge":
+        from . import clipboard
+        try:
+            if args.paste_action == "prepare":
+                print(clipboard.prepare(args.key, args.tmux_base_json))
+                return 0
+            return clipboard.attach(args.session, args.tmux_base_json, args.attach_command)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # Helper subprocess arguments and metadata can contain the token.
+            print("letee: image paste bridge failed. Check private directories and concurrent attachments.", file=sys.stderr)
+            return 1
     if args.command == "version":
         print(__version__)
         return 0
     if args.command == "tmux-path":
         executable = tmux.tmux_executable()
+        print(sessions.WARM_MARKER)
         print(f"{sessions.TMUX_PATH_MARKER}{shutil.which(executable) or executable}")
         return 0
     if args.command == "resurrect":
@@ -240,6 +279,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "forget":
             return 1 if resurrect.forget() == "failed" else 0
         return 0 if resurrect.save(pane_contents=not args.no_pane_contents) == "saved" else 1
+    if args.command == "agents":
+        return agents.install()
     _configure_server(args.server)
     if args.command == "attachment-exited":
         diagnostics.log(

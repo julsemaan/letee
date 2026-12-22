@@ -11,6 +11,9 @@ import re
 from pathlib import Path
 import tomllib
 
+import tomlkit
+from tomlkit.exceptions import ParseError
+
 from . import diagnostics
 from .names import DEFAULT_SERVER, Target, normalize_server, parse_target, validate_host
 
@@ -21,10 +24,26 @@ DEFAULT_SIDEBAR_COLLAPSE_MODE = "compact"
 DEFAULT_STATUS_TIMEOUT = 5
 DEFAULT_AGENT_PANEL_RESIZE_STEP = 5
 DEFAULT_PERSISTENT_SSH = True
+DEFAULT_REMOTE_SESSION_CACHE_SIZE = 20
+DEFAULT_REMOTE_SESSION_CACHE_SIZE_PER_HOST = 6
+DEFAULT_SSH_IMAGE_PASTE = True
 DEFAULT_TMUX_CONFIG_OVERLAY = True
 DEFAULT_SESSION_RESTORE = True
 DEFAULT_SESSION_RESTORE_PANE_CONTENTS = True
-CONFIG_TEXT = f'hosts = []\nprefix = "{DEFAULT_PREFIX}"\nsidebar_width = {DEFAULT_SIDEBAR_WIDTH}\nsidebar_collapse_mode = "{DEFAULT_SIDEBAR_COLLAPSE_MODE}"\nstatus_timeout = {DEFAULT_STATUS_TIMEOUT}\nagent_panel_resize_step = {DEFAULT_AGENT_PANEL_RESIZE_STEP}\npersistent_ssh = true\ntmux_config_overlay = true\nsession_restore = true\nsession_restore_pane_contents = true\n'
+CONFIG_TEXT = f'''hosts = []
+prefix = "{DEFAULT_PREFIX}"
+sidebar_width = {DEFAULT_SIDEBAR_WIDTH}
+sidebar_collapse_mode = "{DEFAULT_SIDEBAR_COLLAPSE_MODE}"
+status_timeout = {DEFAULT_STATUS_TIMEOUT}
+agent_panel_resize_step = {DEFAULT_AGENT_PANEL_RESIZE_STEP}
+persistent_ssh = true
+remote_session_cache_size = {DEFAULT_REMOTE_SESSION_CACHE_SIZE}
+remote_session_cache_size_per_host = {DEFAULT_REMOTE_SESSION_CACHE_SIZE_PER_HOST}
+ssh_image_paste = {str(DEFAULT_SSH_IMAGE_PASTE).lower()}
+tmux_config_overlay = true
+session_restore = true
+session_restore_pane_contents = true
+'''
 
 
 @dataclass(frozen=True)
@@ -416,6 +435,27 @@ def load_persistent_ssh() -> bool:
     return _load_bool("persistent_ssh", DEFAULT_PERSISTENT_SSH)
 
 
+def _cache_limit(name: str, default: int) -> int:
+    cfg, data = _load_config()
+    limit = data.get(name, default)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        diagnostics.error(handling="exit", reason=f"invalid_{name}")
+        raise SystemExit(f"Invalid config {cfg}: {name} must be a nonnegative integer")
+    return limit
+
+
+def load_remote_session_cache_size() -> int:
+    return _cache_limit("remote_session_cache_size", DEFAULT_REMOTE_SESSION_CACHE_SIZE)
+
+
+def load_remote_session_cache_size_per_host() -> int:
+    return _cache_limit("remote_session_cache_size_per_host", DEFAULT_REMOTE_SESSION_CACHE_SIZE_PER_HOST)
+
+
+def load_ssh_image_paste() -> bool:
+    return _load_bool("ssh_image_paste", DEFAULT_SSH_IMAGE_PASTE)
+
+
 def load_tmux_config_overlay() -> bool:
     return _load_bool("tmux_config_overlay", DEFAULT_TMUX_CONFIG_OVERLAY)
 
@@ -439,6 +479,60 @@ def load_hosts() -> list[str]:
     except SystemExit as error:
         diagnostics.error(error, handling="exit", reason="invalid_config_host")
         raise SystemExit(f"Invalid config {cfg}: {error}") from error
+
+
+def config_revision() -> tuple[int, ...] | None:
+    # The inode catches atomic replaces that land within one coarse timestamp tick.
+    try:
+        stat = paths()[0].stat()
+        return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino, stat.st_size
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def _edit_hosts():
+    """Yield the `hosts` array and write config.toml back atomically, keeping comments and layout."""
+    cfg = paths()[0]
+    try:
+        ensure_config()
+        with file_lock(cfg.with_suffix(".lock")):
+            try:
+                document = tomlkit.parse(cfg.read_text())
+            except ParseError as error:
+                diagnostics.error(error, handling="exit", reason="invalid_config_toml")
+                raise SystemExit(f"Invalid config TOML {cfg}: {error}") from error
+            if "hosts" not in document:
+                document["hosts"] = tomlkit.array()
+            hosts = document["hosts"]
+            if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
+                diagnostics.error(handling="exit", reason="invalid_hosts_list")
+                raise SystemExit(f"Invalid config {cfg}: hosts must be a list of strings")
+            yield hosts
+            temporary = cfg.with_suffix(".toml.tmp")
+            temporary.write_text(tomlkit.dumps(document))
+            os.replace(temporary, cfg)
+    except OSError as error:
+        diagnostics.error(error, handling="exit", reason="config_write_failed")
+        raise SystemExit(f"Could not update config {cfg}: {error}") from error
+    diagnostics.log("config.hosts_written", host_count=len(hosts))
+
+
+def add_host(host: str) -> None:
+    host = validate_host(host)
+    with _edit_hosts() as hosts:
+        if host in hosts:
+            raise SystemExit(f"Host already configured: {host}")
+        hosts.append(host)
+
+
+def remove_host(host: str) -> None:
+    host = validate_host(host)
+    with _edit_hosts() as hosts:
+        if host not in hosts:
+            raise SystemExit(f"Host not configured: {host}")
+        while host in hosts:
+            hosts.remove(host)
 
 
 def load_sessions(server: str | None = None) -> list[Target]:

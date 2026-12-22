@@ -30,13 +30,38 @@ Unit tests are safe to run next to a live letee: `tests/__init__.py` points `TMU
 
 ## Install script
 
-`install.sh` pins uv in `UV_VERSION`. To bump it, pick a release from [uv's releases](https://github.com/astral-sh/uv/releases) (0.8.5 or newer) and update the variable, plus the `setup-uv` `version` pins in `.github/workflows/`. CI's `installer` job runs shellcheck and an install, upgrade and uninstall on Linux and macOS.
+`install.sh` pins uv in `UV_VERSION`. To bump it, pick a release from [uv's releases](https://github.com/astral-sh/uv/releases) (0.8.5 or newer) and update the variable, plus the `setup-uv` `version` pins in `.github/workflows/`. CI's `installer` job runs shellcheck and install, upgrade, source replacement and uninstall checks on Linux and macOS.
+
+`sh install.sh --branch NAME` downloads the explicit remote branch archive, then runs its `tools/fetch_tmux.py` using managed Python and `uv run --no-project`. This stages and verifies bundled tmux without creating a development environment or applying the checkout's lockfile, including under `UV_LOCKED=1`. Preparation must succeed before uv replaces the installed tool. The non-editable install copies package files before the temporary source and cache are deleted.
+
+Every install uses `uv tool install --force` so same-version branch updates and switching back to PyPI replace the previous contents. Without `--branch`, `LETEE_VERSION` still pins a published release. Existing command ownership checks apply to both modes. uv's forced replacement is not transactional. A package-build or dependency-download failure during replacement can leave the commands unavailable; rerun the installer to repair the installation.
+
+Run `shellcheck install.sh`, `make test` and `make lint` after installer changes. Unit tests fake external commands. CI uses real uv with controlled branch archives to check published-to-source, same-version source updates and return-to-release behavior, including installed bundle contents and permissions after cleanup.
 
 To smoke-test locally, use a container, never the host:
 
 ```sh
 docker run --rm -v "$PWD:/src:ro" debian:stable-slim sh -c 'apt-get update -qq && apt-get install -yqq curl ca-certificates >/dev/null && sh /src/install.sh && ~/.local/bin/letee version && sh /src/install.sh --uninstall'
 ```
+
+## Vendored tmux
+
+We bundle tmux `next-3.9`, build `20261212-264e7494`, from [tmux-builds preview](https://github.com/tmux/tmux-builds/releases/tag/preview). The four platform archives and `LICENSES.tar.gz` are committed under `release-assets/` so builds do not depend on the rolling upstream release. `make fetch-tmux` verifies their pinned hashes and stages them locally into the ignored `letee/_vendor/tmux/`. Missing or invalid archives fail without downloads or changes to source archives.
+
+To update manually, replace all five archives, update the build and SHA-256 pins in `tools/fetch_tmux.py`, adjust the `.gitignore` allowlist, and update the tmux build text in `.github/workflows/build-publish.yaml` together. Remove the previous platform archives from Git. Keep the release attachment paths unchanged.
+
+Validate with:
+
+```sh
+sha256sum release-assets/*20261212* release-assets/LICENSES.tar.gz
+make fetch-tmux
+make test
+make lint
+make coverage
+uv run python -m ruff check tools/fetch_tmux.py
+```
+
+Use the new build identifier in the checksum command after an update. Run `make build-check` in CI or an isolated build container. Its binary version check invokes tmux without an explicit socket, so do not run it unchanged on the host. The wheel and sdist must contain the extracted bundle, not the raw archives.
 
 ## Vendored tmux-resurrect
 
@@ -176,6 +201,63 @@ These are representative unit checks, not proof that every branch emits an event
 | Right-pane switch and attachment lifetime | `switch_*`, `attachment_requested`/`started`/`exited`; switch/attachment IDs, pane PID as exit generation | cockpit: `test_attachment_lifecycle_uses_unique_identity_and_omits_shell_command`, `test_pane_death_diagnostics_capture_identity_before_native_recovery`; main: `test_attachment_exit_callback_records_captured_state_without_tmux_queries` |
 
 Discovery request IDs do not affect snapshot equality, checked by `test_snapshot_correlation_does_not_affect_equality` and `test_repeated_identical_results_do_not_change_with_new_request_ids`. Status and discovery request IDs identify different layers. `status_worker_completed` and `status_result` carry a `discovery_requests` map keyed by `local` and remote host, with `None` for pending sources. Accepted request/sample/snapshot IDs continue into `entries_built`, render events and `sidebar_entry_draw`. Draw and refresh errors inherit that trace plus entry/render IDs; refresh is a child of the draw operation. Do not infer complete parent-operation propagation across every worker.
+
+### Measuring remote switching
+
+Use opt-in local debug logging. Match `switch_requested` to the input and
+`switch_completed` by switch ID. A physical `attachment_id` survives a swap.
+The persisted `launch_id` changes on each navigation. Match `cache_promoted`
+to `attachment_verify_start`, `attachment_input_ready` and
+`attachment_paste_ready` by launch and attachment. Promotion means the tmux
+queue committed, not that the terminal painted. Check `cache_miss`,
+`cache_parked`, `cache_evicted`, `attachment_control`, verification failures,
+timeouts and `attachment_paste_failed` separately.
+
+Check `attachment_child_exit` before counting a fast sample. It records SSH's
+exit status before cleanup, even when the tmux `attachment_exited` hook cannot
+attribute a dead process. The historical status-1 exit followed first output
+by 197 ms but had no PID or attachment ID. The trace cannot establish its cause.
+
+### Benchmark procedure
+
+Use user-collected measurements or an approved isolated environment. Never
+launch the app against developer sockets. Collect at least 30 successful
+samples per scenario: first visit, warm return, eviction miss, same and
+different hosts, paste on/off and persistence off. Report failures separately
+from p50 and p95. Measure actual repaint using a visible destination marker,
+input response with a harmless echo, and first successful paste independently.
+On a hit, check that the pane and SSH PID survive and no interactive SSH,
+login shell, overlay upload or new tmux client starts.
+
+Repeat with 10, 25, 50 and 100 warm clients, quiet and busy, including 50
+across 20 hosts. Raise the limits for the test. Record memory, CPU, processes,
+FDs, PTYs, SSH channels, traffic and cleanup after eviction, idle expiry,
+detach and quit. Include discovery traffic: the active host polls every
+0.5 seconds and healthy inactive hosts every 10 seconds. Expect one control
+channel per cockpit and master in addition to the interactive channels.
+
+### One-shot attachment diagnostics
+
+`clipboard.setup` records total bridge setup time. Its child operations separate
+`daemon`, `identity`, `remote_prepare`, `daemon_wait`, `control_path`, and `forward`
+costs under the `clipboard.` prefix. `daemon` measures spawning, while
+`daemon_wait` measures readiness time left after remote preparation runs in
+parallel with Node startup. `clipboard.forward_cancel` measures cleanup separately.
+Setup ends before the interactive attachment starts; fallback has outcome
+`fallback`, rather than counting as successful image-paste setup.
+
+Within each attachment's `run_id`, subtract the `monotonic_ns` of
+`attachment_start` from `attachment_first_output` for setup plus relay startup.
+Subtract `attachment_relay_start` instead to exclude bridge setup. These events
+measure first SSH output, not a fully rendered screen or the earlier sidebar
+input. Compare median and slowest warm samples. Logs contain no clipboard
+contents, tokens, or attachment commands.
+
+The installed console script routes preparation through `letee.entrypoint` and
+stdlib-only `letee.paste_paths`, without loading the full CLI. Refresh the console
+script after changing its entry point, using `uv sync` for development installs.
+Update the remote installation too to get this import reduction; older compatible
+remotes still handle the unchanged preparation command through their full CLI.
 
 ### Exception audit and limits
 

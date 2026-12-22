@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import TypeVar
 import curses
 from datetime import datetime
 import locale
@@ -12,13 +13,15 @@ from threading import Event, Thread
 import time
 import unicodedata
 
-from . import operations, runtime, sessions, tmux, tui
+from . import config, operations, parking, runtime, sessions, tmux, tui
+from .errors import TransientError
 from .finder import FILTER_CATEGORIES, SCOPES, Finder, Row
 from .names import WindowTarget
 from .workspace import Identity, Workspace
 
 FINDER_SCOPE_OPTION = "@letee_finder_scope"
 Commit = Callable[[Callable[[], bool]], None]
+T = TypeVar("T")
 FINDER_FILTERS_OPTION = "@letee_finder_filters"
 
 
@@ -50,6 +53,8 @@ class _Popup:
         self.scroll = 0
         self.error = ""
         self.opening: Identity | None = None
+        self.retrying = ""
+        self.closed = Event()
         self.results: SimpleQueue[tuple[Commit | None, SystemExit | Exception | None]] = SimpleQueue()
         self.tabs: list[tuple[int, int, str]] = []
         self.filters_x = 0
@@ -189,6 +194,8 @@ class _Popup:
             if not status:
                 if self.opening:
                     status = "Opening " + tui.spinner_frame(now)
+                    if self.retrying:
+                        status += "  retrying: " + self.retrying
                 elif self.finder.unavailable:
                     status = "Unavailable"
                 elif self.finder.workspace.loading:
@@ -216,10 +223,11 @@ class _Popup:
             return
         self.error = ""
         self.opening = row.key
+        self.retrying = ""
 
         def worker() -> None:
             try:
-                commit = prepare_open(row)
+                commit = _retry(self, lambda: prepare_open(row))
             except (SystemExit, Exception) as exc:
                 self.results.put((None, exc))
             else:
@@ -363,11 +371,10 @@ def run(
     old_mouse = None
     pending = None
     committing = False
-    cancelled = Event()
 
     def commit_worker(commit: Commit) -> None:
         try:
-            commit(cancelled.is_set)
+            _retry(popup, lambda: commit(popup.closed.is_set))
         except (SystemExit, Exception) as exc:
             popup.results.put((None, exc))
         else:
@@ -420,9 +427,10 @@ def run(
             else:
                 popup.error = "Open failed: " + (str(error) or type(error).__name__)
             popup.opening = None
+            popup.retrying = ""
             committing = False
     finally:
-        cancelled.set()
+        popup.closed.set()
         curses.set_escdelay(old_escdelay)
         stdscr.timeout(-1)
         stdscr.keypad(False)
@@ -438,6 +446,20 @@ def run(
         tmux.tmux("set-option", "-t", tmux.SESSION, FINDER_FILTERS_OPTION, filters, capture=True)
 
 
+def _retry(popup: _Popup, action: Callable[[], T]) -> T:
+    """Repeat action through transient failures until it settles or the popup closes."""
+    timing = config.load_timing()
+    delay = timing.retry_initial_delay
+    while True:
+        try:
+            return action()
+        except TransientError as error:
+            popup.retrying = str(error)
+            if popup.closed.wait(delay):
+                raise
+            delay = min(delay * 2, timing.retry_max_delay)
+
+
 def _window_target(row: Row) -> WindowTarget:
     return WindowTarget(row.session.target, row.session.session_id,
                         row.window.window_id, row.session.socket_path)
@@ -445,12 +467,14 @@ def _window_target(row: Row) -> WindowTarget:
 
 def _prepare_destination(row: Row, current_workspace: Callable[[], Workspace]) -> Commit:
     """Validate an existing destination without changing either workspace's focus."""
-    if row.agent is not None:
-        command = sessions.existing_pane_attach_command(row.agent.pane_target)
-    elif row.window is not None:
-        command = sessions.window_attach_command(_window_target(row))
-    else:
-        command = sessions.existing_attach_command(row.session.target, row.session.session_id, row.session.socket_path)
+    def prepare():
+        if row.agent is not None:
+            return sessions.existing_pane_attach_command(row.agent.pane_target)
+        if row.window is not None:
+            return sessions.window_attach_command(_window_target(row))
+        return sessions.existing_attach_command(row.session.target, row.session.session_id, row.session.socket_path)
+
+    command = prepare if parking.candidate(row.session.target) else prepare()
 
     def commit(cancelled: Callable[[], bool] | None = None) -> None:
         # Refresh display metadata too, so a rename during preparation does not
@@ -473,10 +497,10 @@ def main() -> int:
     locale.setlocale(locale.LC_ALL, "")
     reader = runtime.WorkspaceReader()
     try:
-        curses.wrapper(run, reader.current, read_workspace=reader.read,
-                       prepare_open=lambda row: _prepare_destination(row, lambda: reader.current))
+        selected = curses.wrapper(run, reader.current, read_workspace=reader.read,
+                                  prepare_open=lambda row: _prepare_destination(row, lambda: reader.current))
+        return 0 if selected else 130
     except KeyboardInterrupt:
-        pass
+        return 130
     finally:
         reader.close()
-    return 0
