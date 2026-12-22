@@ -22,6 +22,20 @@ class ConfigTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
+    def test_ssh_image_paste_defaults_enabled_and_allows_opt_out(self):
+        self.assertTrue(config.load_ssh_image_paste())
+        self.assertIn("ssh_image_paste = true", config.CONFIG_TEXT)
+        self.write_config("hosts = []\n")
+        self.assertTrue(config.load_ssh_image_paste())
+        self.write_config("ssh_image_paste = false\n")
+        self.assertFalse(config.load_ssh_image_paste())
+        self.write_config("ssh_image_paste = true\n")
+        self.assertTrue(config.load_ssh_image_paste())
+        for value in ('"true"', "1", "[]"):
+            self.write_config(f"ssh_image_paste = {value}\n")
+            with self.assertRaisesRegex(SystemExit, "ssh_image_paste must be a boolean"):
+                config.load_ssh_image_paste()
+
     def test_invalid_config_reports_safe_exit_decision(self):
         cases = (
             ('prefix = "secret value"', config.load_prefix),
@@ -288,6 +302,20 @@ class ConfigTest(unittest.TestCase):
                 ):
                     config.load_agent_panel_resize_step()
 
+    def test_remote_session_cache_limits(self):
+        for name, default in (("remote_session_cache_size", 20), ("remote_session_cache_size_per_host", 6)):
+            load = getattr(config, f"load_{name}")
+            self.write_config("hosts = []\n")
+            self.assertEqual(load(), default)
+            self.assertEqual(config.tomllib.loads(config.CONFIG_TEXT)[name], default)
+            for value in (0, 50):
+                self.write_config(f"{name} = {value}\n")
+                self.assertEqual(load(), value)
+            for value in ("true", "false", "-1", "1.5", '"2"'):
+                self.write_config(f"{name} = {value}\n")
+                with self.assertRaisesRegex(SystemExit, f"{name} must be a nonnegative integer"):
+                    load()
+
     def test_persistent_ssh_defaults_enabled_and_accepts_booleans(self):
         self.write_config("hosts = []\n")
         self.assertTrue(config.load_persistent_ssh())
@@ -347,6 +375,91 @@ class ConfigTest(unittest.TestCase):
                 self.write_config(f'hosts = ["{host}"]\n')
                 with self.assertRaisesRegex(SystemExit, rf"Invalid config .*Invalid host: {host!r}"):
                     config.load_hosts()
+
+    def test_add_and_remove_host_keep_comments_and_other_keys(self):
+        text = '# letee\nhosts = ["dev"]  # remotes\nprefix = "C-a"\n\n[timing]\n# tuned\nretry_max_delay = 7\n'
+        self.write_config(text)
+
+        config.add_host("prod")
+
+        written = (Path(self.tempdir.name) / "config.toml").read_text()
+        self.assertEqual(written, text.replace('["dev"]', '["dev", "prod"]'))
+        self.assertEqual(config.load_hosts(), ["dev", "prod"])
+
+        config.remove_host("dev")
+
+        self.assertEqual((Path(self.tempdir.name) / "config.toml").read_text(), text.replace('["dev"]', '["prod"]'))
+        self.assertFalse((Path(self.tempdir.name) / "config.toml.tmp").exists())
+
+    def test_add_host_creates_missing_hosts_key(self):
+        self.write_config('prefix = "C-a"\n\n[timing]\nretry_max_delay = 7\n')
+
+        config.add_host("dev")
+
+        self.assertEqual(config.load_hosts(), ["dev"])
+        self.assertEqual(config.load_prefix(), "C-a")
+        self.assertEqual(config.load_timing().retry_max_delay, 7)
+
+    def test_add_and_remove_user_at_host(self):
+        self.write_config('hosts = ["dev"]\n')
+
+        config.add_host("julien@example.com")
+        self.assertEqual(config.load_hosts(), ["dev", "julien@example.com"])
+
+        config.remove_host("julien@example.com")
+        self.assertEqual(config.load_hosts(), ["dev"])
+
+    def test_remove_host_removes_duplicate_entries(self):
+        self.write_config('hosts = ["dev", "dev", "prod"]\n')
+
+        config.remove_host("dev")
+
+        self.assertEqual(config.load_hosts(), ["prod"])
+
+    def test_host_edits_reject_duplicates_unknown_and_invalid_hosts(self):
+        self.write_config('hosts = ["dev"]\n')
+        cases = (
+            (config.add_host, "dev", "already configured"),
+            (config.remove_host, "prod", "not configured"),
+            (config.add_host, "bad host", "Invalid host"),
+            (config.add_host, "-oProxy", "Invalid host"),
+        )
+        for edit, host, message in cases:
+            with self.subTest(edit=edit.__name__, host=host):
+                with self.assertRaisesRegex(SystemExit, message):
+                    edit(host)
+                self.assertEqual(config.load_hosts(), ["dev"])
+
+    def test_host_edits_report_write_failures(self):
+        self.write_config('hosts = ["dev"]\n')
+
+        with patch("letee.config.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(SystemExit, "Could not update config .*disk full"):
+                config.add_host("prod")
+
+        self.assertEqual(config.load_hosts(), ["dev"])
+
+    def test_host_edits_reject_invalid_toml_without_writing(self):
+        self.write_config("hosts = [\n")
+
+        with self.assertRaisesRegex(SystemExit, "Invalid config TOML"):
+            config.add_host("dev")
+
+        self.assertEqual((Path(self.tempdir.name) / "config.toml").read_text(), "hosts = [\n")
+
+    def test_config_revision_changes_after_host_write(self):
+        self.write_config("hosts = []\n")
+        before = config.config_revision()
+
+        with patch("letee.config.os.replace", wraps=config.os.replace) as replace:
+            config.add_host("dev")
+
+        replace.assert_called_once()
+        self.assertIsNotNone(before)
+        self.assertNotEqual(config.config_revision(), before)
+
+    def test_config_revision_is_none_without_config(self):
+        self.assertIsNone(config.config_revision())
 
     def test_missing_sessions_file_loads_empty(self):
         self.assertEqual(config.load_sessions(), [])

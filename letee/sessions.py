@@ -6,7 +6,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 import fcntl
-from functools import wraps
+from functools import lru_cache, wraps
 import json
 import os
 from pathlib import Path
@@ -22,14 +22,17 @@ import threading
 import time
 
 from . import diagnostics, resurrect, tmux
+from .errors import TransientError
 from .config import (
-    load_persistent_ssh, load_session_restore, load_timing, load_tmux_config_overlay, remote_tmux_cache_path,
+    load_persistent_ssh, load_remote_session_cache_size, load_remote_session_cache_size_per_host,
+    load_session_restore, load_ssh_image_paste, load_timing, load_tmux_config_overlay, remote_tmux_cache_path,
 )
 from .names import INNER_SERVER_SOCKET, SESSION_ID_RE, PaneTarget, Target, WindowTarget, validate_host, validate_session_name
 
 
 OVERLAY_FILE = Path(__file__).with_name("tmux-overlay.conf")
 REMOTE_OVERLAY_PATH = "~/.config/letee/tmux-overlay.conf"
+OPEN_FILE_FILE = Path(__file__).with_name("open_file.py")
 # Atomic remote install: private dir, temp file, rename. Unconditional rewrite
 # replaces stale remote copies whenever letee ships an updated overlay.
 _SSH_INSTALL_OVERLAY = (
@@ -37,6 +40,11 @@ _SSH_INSTALL_OVERLAY = (
     " && tmp=$(mktemp ~/.config/letee/.tmux-overlay.conf.XXXXXX)"
     " && trap 'rm -f \"$tmp\"' 0 HUP INT TERM"
     " && cat > \"$tmp\" && mv \"$tmp\" ~/.config/letee/tmux-overlay.conf"
+    " && trap - 0 HUP INT TERM"
+    " && tmp=$(mktemp ~/.config/letee/.open_file.py.XXXXXX)"
+    " && trap 'rm -f \"$tmp\"' 0 HUP INT TERM"
+    f" && printf %s {shlex.quote(OPEN_FILE_FILE.read_text())} > \"$tmp\""
+    " && mv \"$tmp\" ~/.config/letee/open_file.py"
     " && trap - 0 HUP INT TERM"
 )
 
@@ -305,13 +313,11 @@ def ensure_ssh_agent() -> str | None:
 
 @_session_operation("sessions.host_check")
 def _check_host(host: str, *, batch_mode: bool) -> bool:
+    persistent = load_persistent_ssh()
     command = ssh_command(
         "-o", f"BatchMode={'yes' if batch_mode else 'no'}",
-        "-o", "ControlMaster=no",
-        "-o", "ControlPath=none",
-        validate_host(host),
-        "true",
-        persistent_ssh=False,
+        *(() if persistent else ("-o", "ControlMaster=no", "-o", "ControlPath=none")),
+        validate_host(host), "true", persistent_ssh=persistent,
     )
     timing = load_timing()
     kwargs: dict[str, object] = {
@@ -403,7 +409,7 @@ def group_hosts(hosts: Iterable[str]) -> list[list[str]]:
 
 @diagnostics.operation("sessions.reset_ssh_masters")
 def reset_ssh_masters(hosts: Iterable[str]) -> None:
-    """Close managed transports before a fresh cockpit starts using SSH."""
+    """Explicitly close managed transports, including those shared by other cockpits."""
     if not load_persistent_ssh():
         return
     for host in dict.fromkeys(validate_host(host) for host in hosts):
@@ -495,6 +501,7 @@ INSTALL_URL = "https://raw.githubusercontent.com/julsemaan/letee/main/install.sh
 INSTALL_COMMAND = f"curl -LsSf {INSTALL_URL} | sh"
 LETEE_MISSING = "letee missing"
 TMUX_PATH_MARKER = "LETEE_TMUX="
+WARM_MARKER = "LETEE_WARM=1"
 
 
 def remote_letee_command(*args: str) -> str:
@@ -511,14 +518,14 @@ _REMOTE_TMUX_PATH = "exec " + remote_letee_command("tmux-path")
 _REMOTE_TMUX_CACHE_LOCK = threading.Lock()
 
 
-def _load_remote_tmux() -> dict[str, str]:
+def _load_remote_tmux() -> dict[str, str | dict[str, str]]:
     try:
         return json.loads(remote_tmux_cache_path().read_text())
     except FileNotFoundError:
         return {}
 
 
-def _save_remote_tmux(cache: dict[str, str]) -> None:
+def _save_remote_tmux(cache: dict[str, str | dict[str, str]]) -> None:
     path = remote_tmux_cache_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -532,11 +539,39 @@ class RemoteLeteeMissing(SystemExit):
 
 def forget_remote_tmux() -> None:
     remote_tmux_cache_path().unlink(missing_ok=True)
+    _control_path.cache_clear()
 
 
 def cached_remote_tmux(host: str) -> str | None:
     """Return host's tmux executable if already known, without contacting it."""
-    return _load_remote_tmux().get(host)
+    entry = _load_remote_tmux().get(host)
+    return entry.get("path") if isinstance(entry, dict) else entry
+
+
+@lru_cache(maxsize=128)
+def _control_path(host: str) -> str:
+    settings = subprocess.run(
+        ssh_command("-G", validate_host(host), persistent_ssh=True), capture_output=True,
+        text=True, timeout=load_timing().local_command_timeout, check=True,
+    )
+    for line in settings.stdout.splitlines():
+        if line.startswith("controlpath ") and os.path.isabs(path := line.removeprefix("controlpath ")):
+            return path
+    raise ValueError("No absolute SSH control path")
+
+
+def warm_master(host: str) -> str:
+    """Group eligible aliases by OpenSSH's expanded managed socket, without connecting."""
+    entry = _load_remote_tmux().get(host)
+    if not isinstance(entry, dict) or entry.get("capability") != WARM_MARKER:
+        return ""
+    if not (load_persistent_ssh() and load_remote_session_cache_size() and load_remote_session_cache_size_per_host()):
+        return ""
+    try:
+        return _control_path(host)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        diagnostics.error(error, handling="fallback", stage="warm_master")
+        return ""
 
 
 def remote_tmux(
@@ -588,8 +623,9 @@ def remote_tmux(
             span.outcome = "missing"
             raise RemoteLeteeMissing(f"letee is not installed on {host} (or not on its login PATH). "
                                      f"Install it there with: {INSTALL_COMMAND}")
+        entry = {"path": path, "capability": WARM_MARKER} if WARM_MARKER in result.stdout.splitlines() else path
         with _REMOTE_TMUX_CACHE_LOCK:
-            _save_remote_tmux(_load_remote_tmux() | {host: path})
+            _save_remote_tmux(_load_remote_tmux() | {host: entry})
         span.outcome = "resolved"
         return path
 
@@ -661,22 +697,70 @@ def _run_inner(operation: str, target: Target, argv: tuple[str, ...], **kwargs: 
     return _run(operation, target, ssh_command(target.host or "", shell_join(argv)), **kwargs)
 
 
+def _remote_overlay_contents() -> str:
+    # Remote letee may predate open-file. Ship the stdlib helper alongside the
+    # overlay and run it with the tmux binary already exposed on PATH.
+    return OVERLAY_FILE.read_text().replace("letee open-file", 'python3 "$HOME/.config/letee/open_file.py"')
+
+
 @_session_operation("sessions.overlay_install")
 def _install_overlay(target: Target) -> None:
-    _run("overlay", target, ssh_command(target.host or "", _SSH_INSTALL_OVERLAY), input=OVERLAY_FILE.read_text())
+    _run("overlay", target, ssh_command(target.host or "", _SSH_INSTALL_OVERLAY), input=_remote_overlay_contents())
 
 
 def _overlay_source(target: Target) -> str:
     return REMOTE_OVERLAY_PATH if target.kind == "ssh" else shlex.quote(str(OVERLAY_FILE))
 
 
-def _remote_attach_command(target: Target, command: str, *, overlay: bool) -> str:
+def _remote_attach_command(
+    target: Target, command: str, *, overlay: bool, tmux_base: tuple[str, ...] | None = None,
+    paste_command: str | None = None,
+) -> str:
+    paste_command = command if paste_command is None else paste_command
     if overlay:
         with diagnostics.operation("sessions.overlay_install"):
             # Only the installer reads the pipe; attachment keeps the terminal stdin.
-            contents = shlex.quote(OVERLAY_FILE.read_text())
-            command = f"printf %s {contents} | ( {_SSH_INSTALL_OVERLAY} ) && {command}"
+            contents = shlex.quote(_remote_overlay_contents())
+            prefix = f"printf %s {contents} | ( {_SSH_INSTALL_OVERLAY} ) && "
+            command = prefix + command
+            paste_command = prefix + paste_command
+    if load_ssh_image_paste():
+        base_json = json.dumps(tmux_base or inner_argv(target.host))
+        # Internal metadata, decoded by clipboard.connection before SSH execution.
+        command = shlex.join(("env", f"LETEE_PASTE_TMUX_BASE={base_json}", command, paste_command))
     return shlex.join(ssh_command("-t", target.host or "", command, interactive=True))
+
+
+def warm_argv(target: Target, argv: list[str], attachment: str) -> list[str]:
+    """Wrap a prepared SSH attachment, preserving the final tmux client's PID."""
+    command = argv[-1]
+    fields = shlex.split(command)
+    paste = len(fields) == 4 and fields[0] == "env" and fields[1].startswith("LETEE_PASTE_TMUX_BASE=")
+    if paste:
+        command = fields[3]
+        from .paste_paths import tmux_base
+        base = tmux_base(fields[1].split("=", 1)[1])
+    else:
+        # Only the interactive invocation has -T, even with restore and selection probes.
+        base = next((fields[i - 3:i] for i in range(3, len(fields))
+                     if fields[i] == "-T" and fields[i - 2] in ("-L", "-S")), [])
+    if len(base) != 3 or base[1] not in ("-L", "-S"):
+        raise ValueError("Missing explicit tmux server")
+    invocation = shlex.join(base) + " -T "
+    if command.count(invocation) != 1:
+        raise ValueError("Ambiguous tmux attachment")
+    command = command.replace(invocation, "exec " + invocation, 1)
+    remote = remote_letee_command("warm-attach", attachment, target.session, json.dumps(base), command, "1" if paste else "0")
+    return [*argv[:-1], remote]
+
+
+def _attach_features() -> str:
+    """Preserve clipboard support and forward only advertised hyperlink support."""
+    try:
+        features = tmux.out("display-message", "-p", "#{client_termfeatures}")
+    except (OSError, SystemExit, subprocess.SubprocessError):
+        return "clipboard"
+    return "clipboard,hyperlinks" if "hyperlinks" in features.split(",") else "clipboard"
 
 
 @_session_operation("sessions.attach_command")
@@ -691,21 +775,25 @@ def attach_command(
     restore = not attach_only and load_session_restore()
     if restore and target.kind == "local":
         resurrect.ensure_restored()
-    command = f"{shell_join(inner_argv(target.host, '-T', 'clipboard'))} {action}"
+    prefix = shell_join(inner_argv(target.host, '-T', _attach_features()))
+    commands = [f"{prefix} {action}"]
+    if target.kind == "ssh" and not attach_only and load_ssh_image_paste():
+        commands.append(commands[0] + ' -e "PI_PASTE_DIR=$PI_PASTE_DIR"')
     if overlay:
-        command += f" \\; source-file {_overlay_source(target)}"
+        commands = [f"{command} \\; source-file {_overlay_source(target)}" for command in commands]
     if target.kind == "local":
-        return f"env -u TMUX {command}"
+        return f"env -u TMUX {commands[0]}"
     if require_ready:
         probe = shell_join(inner_argv(target.host, "show", "-gqv", resurrect.READY_OPTION))
         exists = shell_join(inner_argv(target.host, "has-session", "-t", "=" + target.session))
         # A failed fast attach uses the normal launch-scoped pane-death recovery.
-        command = (f'if ready=$({probe} 2>/dev/null) && [ "$ready" = 1 ] && {exists} 2>/dev/null; '
-                   f'then {command}; else exit 75; fi')
+        commands = [(f'if ready=$({probe} 2>/dev/null) && [ "$ready" = 1 ] && {exists} 2>/dev/null; '
+                     f'then {command}; else exit 75; fi') for command in commands]
     if restore:
         # An old remote letee fails the guard; attachment must still run.
-        command = f"{{ {{ {resurrect.remote_guard(target.host or '')}; }} </dev/null >/dev/null 2>&1; {command}; }}"
-    return _remote_attach_command(target, command, overlay=overlay)
+        guard = resurrect.remote_guard(target.host or '')
+        commands = [f"{{ {{ {guard}; }} </dev/null >/dev/null 2>&1; {command}; }}" for command in commands]
+    return _remote_attach_command(target, commands[0], overlay=overlay, paste_command=commands[-1])
 
 
 @_session_operation("sessions.pane_attach_command")
@@ -720,10 +808,13 @@ def pane_attach_command(pane_target: PaneTarget, *, overlay: bool | None = None)
         f"select-pane -t {shlex.quote(pane_target.pane_id)}",
         f"attach-session -t {shlex.quote(target.session)}",
     )
-    command = f"{shell_join(socket_argv(target.host, pane_target.socket_path))} " + " \\; ".join(parts)
+    command = f"{shell_join(socket_argv(target.host, pane_target.socket_path, '-T', _attach_features()))} " + " \\; ".join(parts)
     if target.kind == "local":
         return f"env -u TMUX {command}"
-    return _remote_attach_command(target, command, overlay=overlay)
+    return _remote_attach_command(
+        target, command, overlay=overlay,
+        tmux_base=socket_argv(target.host, pane_target.socket_path),
+    )
 
 
 def _existing_attach_command(
@@ -752,12 +843,12 @@ def _existing_attach_command(
         parts.append(f"select-window -t {shlex.quote(session_id + ':' + window_id)}")
     if pane_id:
         parts.append(f"select-pane -t {shlex.quote(session_id + ':' + window_id + '.' + pane_id)}")
-    parts.append(f"attach-session -t {shlex.quote(session_id)}")
+    parts.append(f"-T {_attach_features()} attach-session -t {shlex.quote(session_id)}")
     # Separate tmux invocations stop on failed selection, unlike tmux command queues.
     command = " && ".join(f"{prefix} {part}" for part in parts)
     if target.kind == "local":
         return command
-    return _remote_attach_command(target, command, overlay=overlay)
+    return _remote_attach_command(target, command, overlay=overlay, tmux_base=base)
 
 
 def validate_destination(
@@ -843,12 +934,14 @@ def _run(
         except subprocess.TimeoutExpired as error:
             _remote_metadata(operation, target, error)
             diagnostics.error(error, handling="raise", stage="command", operation=operation, target_kind=target.kind)
-            raise SystemExit(f"{operation} {target.format()} timed out") from error
+            raise TransientError(f"{operation} {target.format()} timed out") from error
         except subprocess.CalledProcessError as error:
             _remote_metadata(operation, target, error)
             diagnostics.error(error, handling="raise", stage="command", operation=operation, target_kind=target.kind)
             reason = (error.stderr or "").strip() or f"exit status {error.returncode}"
-            raise SystemExit(f"{operation} {target.format()} failed: {reason}") from error
+            # ssh exits 255 when the connection itself fails.
+            failure = TransientError if target.kind == "ssh" and error.returncode == 255 else SystemExit
+            raise failure(f"{operation} {target.format()} failed: {reason}") from error
         except OSError as error:
             diagnostics.error(error, handling="raise", stage="command", operation=operation, target_kind=target.kind)
             reason = error.strerror or str(error)

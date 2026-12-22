@@ -24,12 +24,18 @@ os.environ.update(
 
 def use_bare_inner_tmux() -> None:
     """Call from setUpModule: inner tmux resolves to bare ``tmux``, so command
-    assertions carry no bundle PATH prefix and need no remote lookup."""
+    assertions carry no bundle PATH prefix and need no remote lookup.
+    Capability queries are tested separately in test_attachment_features.
+    """
     import unittest
     from unittest import mock
 
     for name in ("letee.tmux.tmux_executable", "letee.sessions.remote_tmux", "letee.sessions.cached_remote_tmux"):
         patcher = mock.patch(name, return_value="tmux")
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
+    for name, value in (("_attach_features", "clipboard"), ("load_ssh_image_paste", False)):
+        patcher = mock.patch(f"letee.sessions.{name}", return_value=value)
         patcher.start()
         unittest.addModuleCleanup(patcher.stop)
 

@@ -33,10 +33,16 @@ def validate_session_name(value: str) -> str:
 
 
 def validate_host(value: str) -> str:
-    validate_name(value, "host")
-    if value.startswith("-"):
+    """Accept an SSH alias or user@host; each part must be a safe name."""
+    parts = value.split("@")
+    if len(value) > 64 or len(parts) > 2 or not all(NAME_RE.fullmatch(part) for part in parts):
+        diagnostics.error(handling="exit", reason="invalid_name")
+        raise SystemExit(
+            f"Invalid host: {value!r}. Must be [user@]host, each matching [A-Za-z0-9_.-], 64 chars max"
+        )
+    if any(part.startswith("-") for part in parts):
         diagnostics.error(handling="exit", reason="host_option_prefix")
-        raise SystemExit(f"Invalid host: {value!r}. Must not start with '-'")
+        raise SystemExit(f"Invalid host: {value!r}. Parts must not start with '-'")
     return value
 
 

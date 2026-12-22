@@ -9,7 +9,12 @@ dist/
 *.egg-info/
 .eggs/
 letee/_vendor/tmux/
-release-assets/
+release-assets/*
+!release-assets/tmux-20261212-264e7494-linux-x86_64.tar.gz
+!release-assets/tmux-20261212-264e7494-linux-arm64.tar.gz
+!release-assets/tmux-20261212-264e7494-macos-x86_64.tar.gz
+!release-assets/tmux-20261212-264e7494-macos-arm64.tar.gz
+!release-assets/LICENSES.tar.gz
 
 # Test, coverage, and type-checker caches
 .pytest_cache/

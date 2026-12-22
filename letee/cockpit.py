@@ -29,7 +29,7 @@ from .config import (
     load_tmux_config_overlay,
 )
 from .names import INNER_SERVER_SOCKET, DEFAULT_SERVER, PaneTarget, Target, WindowTarget, parse_target
-from . import attachment, diagnostics, sessions, tmux
+from . import attachment, diagnostics, parking, sessions, tmux, tui
 
 
 def _truecolor_enabled() -> bool:
@@ -157,6 +157,12 @@ ATTACHMENT_AGENT_OPTION = "@letee_attachment_agent"
 ATTACHMENT_SWITCH_OPTION = "@letee_attachment_switch"
 ATTACHMENT_RUN_OPTION = "@letee_attachment_run"
 NO_COCKPIT = "No valid letee. Run: letee"
+# Find popup styling. Passed per popup because tmux next-3.9 removed the global popup options.
+FIND_POPUP_STYLE = (
+    "-b", "rounded",
+    "-s", "fg=default,bg=default",
+    "-S", f"fg=colour{tui.PALETTE_256['teal']}",
+)
 
 
 @dataclass(frozen=True)
@@ -167,6 +173,7 @@ class StatusSnapshot:
     pane_active: bool
     attachment_failure: tuple[Target, str] | None = None
     attachment_failed: bool = False
+    parked_bells: frozenset[Target] = frozenset()
 
 
 def _letee_command(*args: str) -> str:
@@ -193,11 +200,7 @@ def _window_exists() -> bool:
 
 
 def _valid() -> bool:
-    if _option(COCKPIT_OPTION) != "1":
-        return False
-    left = _option(SIDEBAR_PANE_OPTION)
-    right = _option(RIGHT_PANE_OPTION)
-    return bool(left and right and tmux.has_pane(left) and tmux.has_pane(right))
+    return right_pane() is not None
 
 
 def _set_markers(left: str, right: str) -> None:
@@ -357,7 +360,14 @@ def repair_layout(left: str) -> None:
 
 
 def _install_layout_hooks(left: str, sidebar_width: int) -> None:
-    tmux.tmux("set-hook", "-u", "-t", tmux.SESSION, "client-attached")
+    for event, op in (("client-detached", "detach"), ("client-attached", "attach")):
+        callback = f"{shlex.quote(sys.executable)} -m letee.parking #{{q:@letee_relay}} {op}"
+        # attach -d can report the old client's detach after the new attach.
+        guard = "#{?@letee_relay,1,0}"
+        if op == "detach":
+            guard = f"#{{&&:{guard},#{{==:#{{session_attached}},0}}}}"
+        tmux.tmux("set-hook", "-t", tmux.SESSION, event,
+                  f"if-shell -F '{guard}' {{ run-shell {shlex.quote(callback)} }}")
     tmux.tmux("set-hook", "-u", "-t", tmux.SESSION, "client-resized")
     tmux.tmux("set-hook", "-w", "-t", TARGET, "window-resized", f"resize-pane -t {left} -x {sidebar_width}")
 
@@ -402,6 +412,7 @@ def _install_bindings(
     _bind_key(keybindings["next_agent"], "run-shell", _focus_sidebar_command("next_agent"))
     _bind_key(keybindings["previous_session"], "run-shell", _focus_sidebar_command("previous_session"))
     _bind_key(keybindings["next_session"], "run-shell", _focus_sidebar_command("next_session"))
+    right_pane = TARGET + ".{right}"
     _bind_key(keybindings["focus_right"], "select-pane", "-t", right_pane)
     _bind_key(keybindings["help"], "respawn-pane", "-k", "-t", right_pane, help_cmd)
     for slot in range(1, 10):
@@ -431,7 +442,13 @@ def _enable_truecolor() -> None:
 def _install_bell_hook() -> None:
     tmux.tmux("set-window-option", "-t", TARGET, "monitor-bell", "on")
     tmux.tmux("set-option", "-t", tmux.SESSION, "bell-action", "any")
-    tmux.tmux("set-hook", "-t", tmux.SESSION, "alert-bell", "set-option -F -t letee @letee_bell_target '#{@letee_current_target}'")
+    # alert-bell runs in the selected window, not necessarily the one that rang.
+    source = "#{W:#{?#{==:#{window_id},#{hook_window}},#{@letee_attachment_id},}}"
+    tmux.tmux("set-hook", "-t", tmux.SESSION, "alert-bell",
+              "if-shell -F '#{W:#{?#{==:#{window_id},#{hook_window}},#{==:#{window_name},cockpit},}}' "
+              "{ set-option -F -t letee @letee_bell_target '#{@letee_current_target}' } "
+              f"{{ if-shell -F '#{{==:#{{m:*:{source}:*,#{{@letee_park_bells}}}},0}}' "
+              f"{{ set-option -aF -t letee @letee_park_bells ':{source}:' }} }}")
 
 
 def _unavailable_command(target: Target | None = None) -> str:
@@ -530,6 +547,7 @@ def _switching_command(target: Target) -> str:
 
 def _install_right_pane_reset(left: str, right: str, prefix: str) -> None:
     tmux.tmux("set-option", "-p", "-t", right, "remain-on-exit", "on")
+    right = shlex.quote(TARGET + ".{right}")
     target_match = f"#{{==:#{{{EXPECTED_RIGHT_PANE_DEATH_TARGET_OPTION}}},#{{{CURRENT_TARGET_OPTION}}}}}"
     generation_match = _option_equals(EXPECTED_RIGHT_PANE_DEATH_GENERATION_OPTION, "#{pane_pid}")
     attachment_match = (
@@ -607,15 +625,18 @@ def _install_right_pane_reset(left: str, right: str, prefix: str) -> None:
             f"if-shell -F '{match}' {{ run-shell -b {shlex.quote(callback)} }} "
             f"{{ run-shell -b {shlex.quote(unknown_callback)} }} ; "
         )
+    slot = _option_equals(RIGHT_PANE_OPTION, "#{hook_pane}")
+    dead = "#{&&:#{==:#{window_name},cockpit},#{pane_dead}}"
+    visit = "#{||:#{==:#{@letee_cache},},#{==:#{@letee_visit},#{@letee_startup_launch}}}"
     command = (
-        f"if-shell -F '#{{&&:#{{==:#{{hook_pane}},{right}}},#{{pane_dead}}}}' "
+        f"if-shell -F '#{{&&:{slot},#{{&&:{dead},{visit}}}}}' "
         f"{{ {callback_action}{expected_death} }}"
     )
     tmux.tmux("set-hook", "-t", tmux.SESSION, "pane-died", command)
 
 
 def _apply_overlay() -> None:
-    # The Find popup, menus, and messages render on the outer server; theme them like inner sessions.
+    # Menus and messages render on the outer server; theme them like inner sessions.
     # Cosmetic only: a failure must not stop the cockpit or print onto the launching terminal,
     # but its stderr is logged so an unsupported option is diagnosable.
     if not load_tmux_config_overlay():
@@ -650,12 +671,17 @@ def _configure_cockpit(left: str, right: str, prefix: str, sidebar_width: int) -
 def _build(prefix: str, sidebar_width: int) -> None:
     _, wrapper = ensure_config()
     help_cmd = help_command(prefix, load_keybindings())
-    if _window_exists():
+    exists = _window_exists()
+    if exists:
+        parking.invalidate()
         tmux.tmux("kill-window", "-t", TARGET, check=False)
     if tmux.tmux("has-session", "-t", tmux.SESSION, check=False).returncode != 0:
         tmux.tmux("new-session", "-d", "-s", tmux.SESSION, "-n", tmux.WINDOW, help_cmd, config=wrapper)
     else:
-        tmux.tmux("new-window", "-d", "-t", tmux.SESSION, "-n", tmux.WINDOW, help_cmd)
+        if not exists:
+            parking.invalidate()
+        tmux.tmux("new-window", "-d", "-t", tmux.SESSION + ":", "-n", tmux.WINDOW, help_cmd)
+    tmux.tmux("select-window", "-t", TARGET)
     right = tmux.out("display-message", "-p", "-t", TARGET, "#{pane_id}")
     left = tmux.out("split-window", "-h", "-b", "-l", str(sidebar_width), "-P", "-F", "#{pane_id}", "-t", right, _sidebar_command())
     tmux.tmux("set-option", "-u", "-t", tmux.SESSION, SIDEBAR_COMPACT_OPTION)
@@ -676,7 +702,7 @@ def ensure_cockpit(*, restart_sidebar: bool = False) -> None:
         return
     if _option(COCKPIT_OPTION) == "1":
         right = _option(RIGHT_PANE_OPTION)
-        if right and tmux.has_pane(right):
+        if right and tmux.out("list-panes", "-t", TARGET, "-F", "#{pane_id}", check=False) == right:
             left = tmux.out("split-window", "-h", "-b", "-l", str(sidebar_width), "-P", "-F", "#{pane_id}", "-t", right, _sidebar_command())
             tmux.tmux("set-option", "-u", "-t", tmux.SESSION, SIDEBAR_COMPACT_OPTION)
             _configure_cockpit(left, right, prefix, sidebar_width)
@@ -799,7 +825,6 @@ def cockpit() -> int:
             return _attach()
         hosts = load_hosts()
         try:
-            sessions.reset_ssh_masters(hosts)
             sessions.forget_remote_tmux()
             _prepare_remote_hosts(hosts)
         except KeyboardInterrupt as error:
@@ -837,7 +862,7 @@ def expand_sidebar(*, focus_right: bool = False) -> None:
 
 
 def find_work() -> int:
-    """Open Find without changing the sidebar layout or underlying pane focus."""
+    """Preserve layout and focus on opening/cancellation; focus the terminal on selection."""
     if not _valid():
         raise SystemExit(NO_COCKPIT)
     # Expand before display-popup for tmux 3.3; avoid strftime percent markers.
@@ -846,10 +871,14 @@ def find_work() -> int:
         "#{?#{e|>:#{client_width},125},100,#{e|/:#{e|*:#{client_width},80},100}} "
         "#{?#{e|>:#{client_height},37},30,#{e|/:#{e|*:#{client_height},80},100}}",
     ).split()
-    return tmux.tmux(
-        "display-popup", "-E", "-T", " Find ", "-w", width, "-h", height, "-x", "C", "-y", "C",
-        _letee_command("finder"), timeout=None,
+    status = tmux.tmux(
+        "display-popup", "-E", "-T", " Find ", *FIND_POPUP_STYLE, "-w", width, "-h", height, "-x", "C", "-y", "C",
+        _letee_command("finder"), check=False, timeout=None,
     ).returncode
+    if status == 0:
+        # Modal popups block pane selection; cache promotion may replace the pane.
+        tmux.tmux("select-pane", "-t", _require_right_pane())
+    return 0 if status == 130 else status
 
 
 @diagnostics.operation("cockpit.toggle_sidebar")
@@ -898,11 +927,8 @@ def focus_sidebar(region: str = "sessions") -> int:
     return 0
 
 
-def right_pane() -> str | None:
-    if not _valid():
-        return None
-    pane = _option(RIGHT_PANE_OPTION)
-    return pane if pane and tmux.has_pane(pane) else None
+def right_pane(*, entries: list[parking.Entry] | None = None) -> str | None:
+    return parking.snapshot(parking.rows(), entries if entries is not None else [])
 
 
 def _require_right_pane() -> str:
@@ -979,7 +1005,8 @@ def _install_attachment_identity(pane: str, generation: str, fields: dict[str, s
 _RESPAWN_SUCCEEDED = "letee-respawn-succeeded"
 
 
-def _respawn_attachment(pane: str, command: str, target: Target | None = None) -> str:
+def _respawn_attachment(pane: str, command: str, target: Target | None = None, *,
+                        env: tuple[str, ...] = (), cache: str = "", attachment_id: str = "") -> str:
     # These commands share one native queue. Record success before the diagnostic
     # PID query, so even a query failure cannot turn a successful respawn into an
     # application failure. A respawn error aborts the queue before the marker.
@@ -987,9 +1014,17 @@ def _respawn_attachment(pane: str, command: str, target: Target | None = None) -
         "set-option", "-p", "-t", pane, ATTACHMENT_TARGET_OPTION, target.format(), ";",
         "set-option", "-p", "-F", "-t", pane, ATTACHMENT_LAUNCH_GENERATION_OPTION, "#{pane_pid}", ";",
     )
+    if cache:
+        metadata += (
+            "set-option", "-p", "-F", "-t", pane, "@letee_visit", "#{@letee_startup_launch}", ";",
+            "set-option", "-p", "-t", pane, "@letee_cache", cache, ";",
+            "set-option", "-p", "-t", pane, ATTACHMENT_ID_OPTION, attachment_id, ";",
+            "set-option", "-p", "-F", "-t", pane, ATTACHMENT_GENERATION_OPTION, "#{pane_pid}", ";",
+            "set-option", "-t", tmux.SESSION, "@letee_relay", attachment_id, ";",
+        )
     try:
         result = tmux.tmux(
-            "respawn-pane", "-k", "-t", pane, command, ";",
+            "respawn-pane", "-k", "-t", pane, *env, command, ";",
             "display-message", "-p", _RESPAWN_SUCCEEDED, ";", *metadata,
             "display-message", "-p", "-t", pane, "#{pane_pid}", capture=True,
         )
@@ -1022,6 +1057,8 @@ def switch(
     input_id: str | None = None,
     launch_id: str | None = None,
     placeholder: bool = False,
+    destination: dict[str, str] | None = None,
+    reuse: bool = True,
 ) -> None:
     """Show attach_command for target; placeholder marks a status screen rather than an attachment."""
     debug = diagnostics.get_diagnostics(server=tmux.SERVER)
@@ -1031,8 +1068,9 @@ def switch(
         action_id = action_id or context.get("action_id")
         input_id = input_id or context.get("input_id")
         switch_id = action_id or debug.new_id("switch")
+    entries = []
     try:
-        pane = right_pane()
+        pane = right_pane(entries=entries)
     except BaseException as error:
         diagnostics.error(error, handling="propagated", operation="switch_right_pane_lookup")
         debug.emit(
@@ -1081,25 +1119,53 @@ def switch(
         debug.emit(f"switch_{kind}", **fields, stage=name, status="completed")
         return result
 
-    def update_markers() -> float:
-        # Publish before the active target so shortcut navigation is protected too.
-        deadline = float(time.monotonic() + startup_timeout(target))
-        tmux.tmux("set-option", "-t", tmux.SESSION, STARTUP_OPTION, f"{target.format()}\t{deadline}")
-        if launch_id is not None:
-            tmux.tmux("set-option", "-t", tmux.SESSION, STARTUP_LAUNCH_OPTION, launch_id)
-        tmux.tmux("set-option", "-u", "-t", tmux.SESSION, RENAMED_TARGET_OPTION)
-        marker_update = (
-            f"set-option -p -t {pane} {ATTACHMENT_LAUNCH_GENERATION_OPTION} '' ; "
-            f"set-option -u -t {tmux.SESSION} {ATTACHMENT_FAILURE_TARGET_OPTION} ; "
-            f"set-option -u -t {tmux.SESSION} {ATTACHMENT_FAILURE_GENERATION_OPTION} ; "
-            f"set-option -t {tmux.SESSION} {CURRENT_TARGET_OPTION} {shlex.quote(target.format())}"
-        )
-        tmux.tmux("if-shell", "-F", "1", marker_update)
-        if agent_id:
-            tmux.tmux("set-option", "-t", tmux.SESSION, CURRENT_AGENT_OPTION, agent_id)
+    deadline = float(time.monotonic() + startup_timeout(target))
+    launch = launch_id or (uuid.uuid4().hex if target.host and not placeholder else "")
+    master = sessions.warm_master(target.host) if target.host and not placeholder else ""
+
+    def markers(slot: str, *, warm: bool = True) -> str:
+        startup = f"{target.format()}\t{deadline}"
+        commands = [
+            f"set-option -t letee {STARTUP_OPTION} {shlex.quote(startup)}",
+            f"set-option -t letee {STARTUP_LAUNCH_OPTION} {shlex.quote(launch)}",
+            f"set-option -u -t letee {RENAMED_TARGET_OPTION}",
+            f"set-option -u -t letee {ATTACHMENT_FAILURE_TARGET_OPTION}",
+            f"set-option -u -t letee {ATTACHMENT_FAILURE_GENERATION_OPTION}",
+            f"set-option -t letee {CURRENT_TARGET_OPTION} {target.format()}",
+            f"set-option -t letee {CURRENT_AGENT_OPTION} {shlex.quote(agent_id)}" if agent_id else
+            f"set-option -u -t letee {CURRENT_AGENT_OPTION}",
+            f"set-option -u -t letee {BELL_TARGET_OPTION}",
+        ]
+        if warm:
+            commands.extend([
+                f"set-option -p -t {slot} @letee_visit {launch}",
+                f"set-option -F -t {slot} @letee_relay '#{{{ATTACHMENT_ID_OPTION}}}'",
+                f"set-option -p -t {slot} {ATTACHMENT_RUN_OPTION} {shlex.quote(debug.run_id or '')}",
+                f"set-option -p -t {slot} {ATTACHMENT_SWITCH_OPTION} {shlex.quote(switch_id or '')}",
+                f"set-option -p -t {slot} {ATTACHMENT_AGENT_OPTION} {shlex.quote(agent_id or '')}",
+            ])
         else:
-            tmux.tmux("set-option", "-u", "-t", tmux.SESSION, CURRENT_AGENT_OPTION)
-        tmux.tmux("set-option", "-u", "-t", tmux.SESSION, BELL_TARGET_OPTION)
+            commands.extend([
+                f"set-option -p -t {slot} {ATTACHMENT_LAUNCH_GENERATION_OPTION} ''",
+                f"set-option -pu -t {slot} @letee_cache",
+                "set-option -u -t letee @letee_relay",
+            ])
+        return " ; ".join(commands)
+
+    if entries:
+        pane, hit = parking.exchange(entries, pane, target, master, launch, markers, destination or {},
+                                     reuse=reuse and not placeholder)
+        if hit:
+            debug.emit("cache_hit", **_switch_fields(target, pane, switch_id, action_id, input_id),
+                       launch_id=launch)
+            debug.emit("switch_completed", **_switch_fields(target, pane, switch_id, action_id, input_id),
+                       agent_id=agent_id, launch_id=launch, cache="hit")
+            return
+    if target.host:
+        diagnostics.log("cache_miss", launch_id=launch, target=target.format(), eligible=bool(master))
+
+    def update_markers() -> float:
+        tmux.tmux("if-shell", "-F", "1", markers(pane, warm=False))
         return deadline
 
     replacement = _record_attachment_replacement(pane, reason="switch", switch_id=switch_id) if debug.enabled else None
@@ -1144,25 +1210,44 @@ def switch(
         deadline = float(time.monotonic() + startup_timeout(target))
         tmux.tmux("set-option", "-t", tmux.SESSION, STARTUP_OPTION, f"{target.format()}\t{deadline}")
     parts = shlex.split(attach_command)
-    if target.kind == "ssh" and parts and parts[0] == "ssh":
-        attach_command = attachment.command(target, attach_command)
-    attachment_id = None
-    if debug.enabled and not placeholder:
-        attachment_id = uuid.uuid4().hex
-    if attachment_id:
-        diagnostics.log(
-            "attachment_requested", attachment_id=attachment_id,
-            **_switch_fields(target, pane, switch_id, action_id, input_id), agent_id=agent_id,
-        )
-    generation = stage(
-        "respawn",
-        "right_pane_respawn",
-        lambda: _respawn_attachment(pane, attach_command, target)
-        if not placeholder
-        else tmux.tmux("respawn-pane", "-k", "-t", pane, attach_command),
-    )
+    relay = target.kind == "ssh" and parts and parts[0] == "ssh" and not placeholder
+    attachment_id = uuid.uuid4().hex if not placeholder and (relay or debug.enabled) else ""
+    env = ()
+    argv_file = None
+    try:
+        if relay:
+            attach_command, argv_file = attachment.command(target, attach_command)
+            if not master:
+                # First lookup may have advertised support during cold preparation.
+                master = sessions.warm_master(target.host)
+                if master and entries:
+                    parking.reconcile(parking.key(master))
+            values = dict(ATTACHMENT_ID=attachment_id, LAUNCH_ID=launch, SCOPE=tmux.SOCKET, COCKPIT=tmux.SERVER,
+                          MASTER=master, INPUT_ID=input_id or "", SWITCH_ID=switch_id or "")
+            env = tuple(arg for name, value in values.items() for arg in ("-e", f"LETEE_{name}={value}"))
+        if attachment_id:
+            diagnostics.log(
+                "attachment_requested", attachment_id=attachment_id, launch_id=launch,
+                **_switch_fields(target, pane, switch_id, action_id, input_id), agent_id=agent_id,
+            )
+        def respawn():
+            nonlocal argv_file
+            generation = (
+                _respawn_attachment(pane, attach_command, target, env=env, cache=parking.key(master) if relay else "",
+                                    attachment_id=attachment_id)
+                if not placeholder else tmux.tmux("respawn-pane", "-k", "-t", pane, attach_command)
+            )
+            # The helper owns the file as soon as launch is confirmed, before stage reporting.
+            argv_file = None
+            return generation
+
+        generation = stage("respawn", "right_pane_respawn", respawn)
+    except BaseException:
+        if argv_file is not None:
+            argv_file.unlink(missing_ok=True)
+        raise
     replaced()
-    if attachment_id:
+    if attachment_id and debug.enabled:
         _install_attachment_identity(pane, generation, {
             ATTACHMENT_ID_OPTION: attachment_id,
             ATTACHMENT_TARGET_OPTION: target.format(),
@@ -1171,7 +1256,7 @@ def switch(
             ATTACHMENT_RUN_OPTION: debug.run_id,
         })
         diagnostics.log(
-            "attachment_started", attachment_id=attachment_id,
+            "attachment_started", attachment_id=attachment_id, launch_id=launch,
             generation=int(generation) if generation.isdecimal() else None,
             **_switch_fields(target, pane, switch_id, action_id, input_id), agent_id=agent_id,
         )
@@ -1192,16 +1277,23 @@ def open_session(target: Target, attach_command: str | Callable[[], str] | None 
     switch(target, attach_command if attach_command is not None else sessions.attach_command(target))
 
 
+def destination_fields(destination: WindowTarget | PaneTarget) -> dict[str, str]:
+    return dict(session_id=destination.session_id, socket_path=destination.socket_path,
+                window_id=destination.window_id, pane_id=getattr(destination, "pane_id", ""))
+
+
 def open_window(window: WindowTarget, attach_command: str | Callable[[], str] | None = None) -> None:
     """Open an existing window without selecting an agent or a different pane."""
-    switch(window.target, attach_command if attach_command is not None else lambda: sessions.window_attach_command(window))
+    switch(window.target, attach_command if attach_command is not None else lambda: sessions.window_attach_command(window),
+           destination=destination_fields(window))
 
 
 def open_agent(
     pane_target: PaneTarget, agent_id: str, attach_command: str | Callable[[], str] | None = None,
 ) -> None:
     """Open an agent's exact pane using the existing switch behavior."""
-    switch(pane_target.target, attach_command if attach_command is not None else sessions.pane_attach_command(pane_target), agent_id)
+    switch(pane_target.target, attach_command if attach_command is not None else sessions.pane_attach_command(pane_target), agent_id,
+           destination=destination_fields(pane_target))
 
 
 @diagnostics.operation("cockpit.set_expected_right_pane_death")
@@ -1431,6 +1523,7 @@ def _parse_status_snapshot(text: str) -> StatusSnapshot | None:
     if len(fields) != 8 or fields[7] != ".":
         return None
     active_pane, sidebar_pane, current_target, bell_target, current_agent, failed_target, failed_generation, _ = fields
+    bell_target, *parked = bell_target.split(",")
     failure_target = _parse_target_option(failed_target)
     failure = (
         (failure_target, failed_generation)
@@ -1443,13 +1536,15 @@ def _parse_status_snapshot(text: str) -> StatusSnapshot | None:
         current_agent or None,
         not sidebar_pane or active_pane == sidebar_pane,
         failure,
+        parked_bells=frozenset(t for value in parked if (t := _parse_target_option(value))),
     )
 
 
 def status_snapshot() -> StatusSnapshot | None:
+    bells = "#{W:#{?#{m:*:#{@letee_attachment_id}:*,#{@letee_park_bells}},#,#{@letee_attachment_target},}}"
     text = tmux.out(
         "display-message", "-p", "-t", TARGET,
-        f"#{{pane_id}}\t#{{{SIDEBAR_PANE_OPTION}}}\t#{{{CURRENT_TARGET_OPTION}}}\t#{{{BELL_TARGET_OPTION}}}\t#{{{CURRENT_AGENT_OPTION}}}\t#{{{ATTACHMENT_FAILURE_TARGET_OPTION}}}\t#{{{ATTACHMENT_FAILURE_GENERATION_OPTION}}}\t.",
+        f"#{{pane_id}}\t#{{{SIDEBAR_PANE_OPTION}}}\t#{{{CURRENT_TARGET_OPTION}}}\t#{{{BELL_TARGET_OPTION}}}{bells}\t#{{{CURRENT_AGENT_OPTION}}}\t#{{{ATTACHMENT_FAILURE_TARGET_OPTION}}}\t#{{{ATTACHMENT_FAILURE_GENERATION_OPTION}}}\t.",
         check=False,
     )
     return _parse_status_snapshot(text)
@@ -1461,7 +1556,12 @@ def current_target(*, repair: bool = False) -> Target | None:
     pane = right_pane()
     if not pane:
         return target
-    command = tmux.out("display-message", "-p", "-t", pane, "#{pane_start_command}", check=False)
+    command = tmux.out("display-message", "-p", "-t", pane,
+                       "#{?#{&&:#{@letee_cache},#{==:#{@letee_attachment_generation},#{pane_pid}}},"
+                       "warm=#{@letee_attachment_target},#{pane_start_command}}", check=False)
+    if command.startswith("warm="):
+        # Navigation intent only. The relay, not this marker, authorizes input.
+        return _parse_target_option(command.removeprefix("warm="))
     if target is not None:
         deadline = startup_deadline(target)
         if deadline is not None and time.monotonic() < deadline:
@@ -1472,7 +1572,8 @@ def current_target(*, repair: bool = False) -> Target | None:
         parts = shlex.split(command)
         parsed_command = command
         parsed_target = None
-        if len(parts) >= 7 and parts[:3] == [sys.executable, "-m", "letee.attachment"] and parts[4:6] == ["--", "ssh"]:
+        if (len(parts) >= 6 and parts[:3] == [sys.executable, "-m", "letee.attachment"]
+                and (parts[4] == "--argv-file" or parts[4:6] == ["--", "ssh"])):
             parsed_target = parse_target(parts[3])
             parsed_command = ""
         elif parts and parts[0] == "ssh":

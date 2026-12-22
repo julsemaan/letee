@@ -3,7 +3,7 @@ import subprocess
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from letee import cockpit, config, tmux
 from letee.__main__ import main
@@ -11,7 +11,23 @@ from letee.names import server_socket
 
 
 class FinderEntrypointsTest(unittest.TestCase):
-    def test_popup_preserves_layout_and_focus_in_named_server(self):
+    def test_popup_focuses_current_right_pane_after_closing_in_named_server(self):
+        right_pane = "%old"
+        popup_closed = False
+
+        def run_command(args, **kwargs):
+            nonlocal right_pane, popup_closed
+            if "display-popup" in args:
+                right_pane = "%promoted"
+                popup_closed = True
+            else:
+                self.assertTrue(popup_closed)
+            return subprocess.CompletedProcess(args, 0)
+
+        def current_right_pane():
+            self.assertTrue(popup_closed)
+            return right_pane
+
         with (
             patch.object(tmux, "SERVER", "work"),
             patch.object(tmux, "SOCKET", server_socket("work")),
@@ -21,7 +37,8 @@ class FinderEntrypointsTest(unittest.TestCase):
             patch.object(cockpit, "expand_sidebar") as expand,
             patch.object(cockpit, "ensure_config") as ensure_config,
             patch.object(tmux, "out", return_value="100 30") as dimensions,
-            patch("letee.tmux.subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as run,
+            patch.object(cockpit, "right_pane", side_effect=current_right_pane) as lookup,
+            patch("letee.tmux.subprocess.run", side_effect=run_command) as run,
         ):
             self.assertEqual(cockpit.find_work(), 0)
 
@@ -30,15 +47,34 @@ class FinderEntrypointsTest(unittest.TestCase):
             "#{?#{e|>:#{client_width},125},100,#{e|/:#{e|*:#{client_width},80},100}} "
             "#{?#{e|>:#{client_height},37},30,#{e|/:#{e|*:#{client_height},80},100}}",
         )
-        run.assert_called_once_with(
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[0], call(
             ["tmux", "-L", server_socket("work"), "display-popup", "-E", "-T", " Find ",
+             "-b", "rounded", "-s", "fg=default,bg=default", "-S", "fg=colour30",
              "-w", "100", "-h", "30", "-x", "C", "-y", "C",
              shlex.join([sys.executable, "-m", "letee", "-L", "work", "finder"])],
-            text=True, capture_output=False, check=True, timeout=None,
-        )
+            text=True, capture_output=False, check=False, timeout=None,
+        ))
+        lookup.assert_called_once_with()
+        self.assertEqual(run.call_args_list[1].args[0],
+                         ["tmux", "-L", server_socket("work"), "select-pane", "-t", "%promoted"])
         ensure.assert_not_called()
         expand.assert_not_called()
         ensure_config.assert_not_called()
+
+    def test_popup_cancellation_and_failure_preserve_focus(self):
+        for status, expected in ((130, 0), (1, 1), (2, 2)):
+            with (
+                self.subTest(status=status),
+                patch.object(cockpit, "_valid", return_value=True),
+                patch.object(tmux, "out", return_value="100 30"),
+                patch.object(tmux, "tmux", return_value=subprocess.CompletedProcess([], status)) as command,
+                patch.object(cockpit, "right_pane") as lookup,
+            ):
+                self.assertEqual(cockpit.find_work(), expected)
+                command.assert_called_once()
+                self.assertFalse(command.call_args.kwargs["check"])
+                lookup.assert_not_called()
 
     def test_popup_requires_existing_valid_cockpit(self):
         with (
