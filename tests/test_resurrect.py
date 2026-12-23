@@ -408,6 +408,7 @@ class RemoteCommandTest(unittest.TestCase):
         with patch("letee.resurrect.load_session_restore_pane_contents", return_value=False):
             self.assertTrue(resurrect.remote_command("restore").endswith("resurrect restore --no-pane-contents'"))
             self.assertIn("resurrect restore --no-pane-contents", resurrect.remote_guard("dev"))
+            self.assertNotIn("--no-pane-contents", resurrect.remote_command("forget"))
 
     def test_guard_checks_marker_before_restoring(self):
         self.assertEqual(

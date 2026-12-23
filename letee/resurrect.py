@@ -186,9 +186,11 @@ def forget() -> str:
 def remote_command(action: str) -> str:
     """Run `letee resurrect <action>` in a login shell, like the tmux-path lookup.
 
-    The flag is only added when disabled, so remote letee versions without it keep working.
+    The flag is only added to save and restore when disabled, so remote letee versions
+    without it keep working.
     """
-    flag = () if load_session_restore_pane_contents() else ("--no-pane-contents",)
+    disabled = action in ("save", "restore") and not load_session_restore_pane_contents()
+    flag = ("--no-pane-contents",) if disabled else ()
     return sessions.remote_letee_command("resurrect", action, *flag)
 
 
