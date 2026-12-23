@@ -71,7 +71,8 @@ class FakeServer:
             lines = pane.screen
         else:
             assert counters
-            start, end = int(args[5]), int(args[7])
+            start = -len(pane.history) if args[5] == "-" else int(args[5])
+            end = int(args[7])
             assert end == -1
             lines = pane.history[len(pane.history) + start:]
         return subprocess.CompletedProcess(args, 0, counters + "".join(f"{line}\n" for line in lines), "")
@@ -103,7 +104,7 @@ class PaneLogTestCase(unittest.TestCase):
 class SaveTest(PaneLogTestCase):
     def test_first_save_captures_history_and_screen(self):
         self.pane.output("a", "b")
-        self.assertEqual(self.save(), [("-S", "-2", "-E", "-1"), ()])
+        self.assertEqual(self.save(), [("-S", "-", "-E", "-1"), ()])
         self.assertEqual(self.log(), f"{R}a\nb\n")
         self.assertEqual((self.dir / "panes" / "%1.screen").read_text(), f"{R}$ prompt\n")
         entry = self.state()["panes"]["%1"]
@@ -140,8 +141,7 @@ class SaveTest(PaneLogTestCase):
                 self.pane.output("a", "b")
                 self.save()
                 change(self.pane)
-                size = len(self.pane.history)
-                self.assertEqual(self.save()[0], ("-S", f"-{size}", "-E", "-1"))
+                self.assertEqual(self.save()[0], ("-S", "-", "-E", "-1"))
                 self.assertEqual(self.log(), R + "".join(f"{line}\n" for line in self.pane.history))
 
     def test_empty_history_writes_empty_log(self):
@@ -153,7 +153,7 @@ class SaveTest(PaneLogTestCase):
         self.save()
         self.server.key = "300 400"
         self.pane.output("c")
-        self.assertEqual(self.save()[0], ("-S", "-3", "-E", "-1"))
+        self.assertEqual(self.save()[0], ("-S", "-", "-E", "-1"))
         self.assertEqual(self.state()["server"], "300 400")
 
     def test_compaction_keeps_history_limit(self):
@@ -201,6 +201,13 @@ class SaveTest(PaneLogTestCase):
         self.save()
         self.assertEqual(self.log(), f"{R}a\nb\n")
         self.assertEqual(self.state()["panes"]["%1"]["added"], 2)
+
+    def test_rows_arriving_before_full_capture_are_saved(self):
+        self.pane.output("a", "b")
+        self.server.before_capture.append(lambda: self.pane.output("c"))
+        self.save()
+        self.assertEqual(self.log(), f"{R}a\nb\nc\n")
+        self.assertEqual(self.state()["panes"]["%1"]["added"], 3)
 
     def test_rows_that_keep_arriving_end_in_full_capture(self):
         self.pane.output("a")

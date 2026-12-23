@@ -103,9 +103,9 @@ class _Capture:
         text = self.capture(pane)
         return None if text is None else _RESET + text
 
-    def history(self, pane: _Pane, rows: int) -> tuple[str, _Pane] | None:
-        """Capture the bottom `rows` history rows, with the pane's counters as of that capture."""
-        text = self.capture(pane, "-S", f"-{rows}", "-E", "-1",
+    def history(self, pane: _Pane, start: str) -> tuple[str, _Pane] | None:
+        """Capture history from line `start`, with the pane's counters as of that capture."""
+        text = self.capture(pane, "-S", start, "-E", "-1",
                             before=("display-message", "-p", "-t", pane.id, _COUNTERS, ";"))
         if text is None:
             return None
@@ -123,7 +123,8 @@ class _Capture:
             rows = pane.history_size if fresh else delta
             if not rows:
                 return "", fresh, pane
-            captured = self.history(pane, rows)
+            # A full capture takes the whole history, including rows that arrived since the listing.
+            captured = self.history(pane, "-" if fresh else f"-{rows}")
             if captured is None:
                 return None
             text, current = captured
