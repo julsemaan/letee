@@ -220,6 +220,20 @@ class SaveTest(PaneLogTestCase):
         self.assertEqual(self.state()["panes"], {})
         self.assertFalse((self.dir / "panes" / "%1.log").exists())
 
+    def test_screen_timeout_after_append_forces_full_capture(self):
+        def timeout():
+            raise subprocess.TimeoutExpired("tmux", 42)
+
+        self.pane.output("a", "b")
+        self.save()
+        self.pane.output("c")
+        self.server.before_capture.extend([lambda: None, timeout])
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.save()
+        self.assertNotIn("%1", self.state()["panes"])
+        self.save()
+        self.assertEqual(self.log(), f"{R}a\nb\nc\n")
+
     def test_failed_listing_raises(self):
         with self.assertRaises(subprocess.CalledProcessError):
             pane_log.save(lambda *args, **kwargs: subprocess.CompletedProcess(args, 1, "", ""), self.dir)

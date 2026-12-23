@@ -177,15 +177,14 @@ def save(run: Run, directory: Path) -> None:
     entries = dict(previous["panes"]) if previous["server"] == server else {}
     try:
         for pane in panes:
-            entry = capture.save_pane(pane, entries.get(pane.id))
-            if entry is None:
-                entries.pop(pane.id, None)
-            else:
+            entry = capture.save_pane(pane, entries.pop(pane.id, None))
+            if entry is not None:
                 entries[pane.id] = entry
         live = {pane.id for pane in panes}
         entries = {pane_id: entry for pane_id, entry in entries.items() if pane_id in live}
     finally:
-        # Panes not reached keep their old entries, which still match their files.
+        # Panes not reached keep their old entries, which still match their files; the pane
+        # that failed has none, so its next save is a full capture.
         _write_atomic(_state_file(directory), json.dumps({"server": server, "panes": entries}))
     for path in panes_dir(directory).glob("%*"):
         if path.name.split(".")[0] not in entries:
