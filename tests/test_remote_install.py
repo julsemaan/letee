@@ -58,13 +58,13 @@ class RemoteInstallTest(unittest.TestCase):
     def test_success_keeps_waiting_for_connection_and_ignores_keys(self):
         output, run, *_ = self.run_screen([b"i", None, b"i"], returncodes=[0])
         run.assert_called_once()
-        self.assertIn("letee installed on dev. Connecting…", output)
+        self.assertIn("letee installed on dev. Connecting...", output)
 
     def test_failure_shows_status_and_accepts_retry(self):
         output, run, *_ = self.run_screen([b"i", None, b"i"], returncodes=[1, 0])
         self.assertEqual(run.call_count, 2)
         self.assertIn("Install failed with exit status 1. Press i to try again.", output)
-        self.assertIn("Connecting…", output)
+        self.assertIn("Connecting...", output)
 
     def test_terminal_is_restored_around_every_wait(self):
         _, _, restore, cbreak = self.run_screen([b"i"], returncodes=[0])

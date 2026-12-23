@@ -64,6 +64,6 @@ def main(target: Target) -> int:
         returncode = install(host)
         if returncode == 0:
             # The sidebar replaces this pane once discovery finds letee on the host.
-            _show(f"\nletee installed on {host}. Connecting…")
+            _show(f"\nletee installed on {host}. Connecting...")
             _spin(states, until_key=False)
         _show(f"\nInstall failed with exit status {returncode}. Press i to try again.\n{manual}")
