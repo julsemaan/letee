@@ -29,6 +29,7 @@ DEFAULT_REMOTE_SESSION_CACHE_SIZE_PER_HOST = 6
 DEFAULT_SSH_IMAGE_PASTE = True
 DEFAULT_TMUX_CONFIG_OVERLAY = True
 DEFAULT_SESSION_RESTORE = True
+DEFAULT_SESSION_RESTORE_PANE_CONTENTS = True
 DEFAULT_EXPERIMENTAL_NATIVE_CODEX = True
 CONFIG_TEXT = f'''hosts = []
 prefix = "{DEFAULT_PREFIX}"
@@ -42,6 +43,7 @@ remote_session_cache_size_per_host = {DEFAULT_REMOTE_SESSION_CACHE_SIZE_PER_HOST
 ssh_image_paste = {str(DEFAULT_SSH_IMAGE_PASTE).lower()}
 tmux_config_overlay = true
 session_restore = true
+session_restore_pane_contents = true
 experimental_native_codex = {str(DEFAULT_EXPERIMENTAL_NATIVE_CODEX).lower()}
 '''
 
@@ -422,22 +424,21 @@ def load_agent_panel_resize_step() -> int:
     return step
 
 
-def load_experimental_native_codex() -> bool:
+def _load_bool(key: str, default: bool) -> bool:
     cfg, data = _load_config()
-    enabled = data.get("experimental_native_codex", DEFAULT_EXPERIMENTAL_NATIVE_CODEX)
-    if not isinstance(enabled, bool):
-        diagnostics.error(handling="exit", reason="invalid_experimental_native_codex")
-        raise SystemExit(f"Invalid config {cfg}: experimental_native_codex must be a boolean")
-    return enabled
+    value = data.get(key, default)
+    if not isinstance(value, bool):
+        diagnostics.error(handling="exit", reason=f"invalid_{key}")
+        raise SystemExit(f"Invalid config {cfg}: {key} must be a boolean")
+    return value
 
 
 def load_persistent_ssh() -> bool:
-    cfg, data = _load_config()
-    persistent = data.get("persistent_ssh", DEFAULT_PERSISTENT_SSH)
-    if not isinstance(persistent, bool):
-        diagnostics.error(handling="exit", reason="invalid_persistent_ssh")
-        raise SystemExit(f"Invalid config {cfg}: persistent_ssh must be a boolean")
-    return persistent
+    return _load_bool("persistent_ssh", DEFAULT_PERSISTENT_SSH)
+
+
+def load_experimental_native_codex() -> bool:
+    return _load_bool("experimental_native_codex", DEFAULT_EXPERIMENTAL_NATIVE_CODEX)
 
 
 def _cache_limit(name: str, default: int) -> int:
@@ -458,30 +459,19 @@ def load_remote_session_cache_size_per_host() -> int:
 
 
 def load_ssh_image_paste() -> bool:
-    cfg, data = _load_config()
-    enabled = data.get("ssh_image_paste", DEFAULT_SSH_IMAGE_PASTE)
-    if not isinstance(enabled, bool):
-        diagnostics.error(handling="exit", reason="invalid_ssh_image_paste")
-        raise SystemExit(f"Invalid config {cfg}: ssh_image_paste must be a boolean")
-    return enabled
+    return _load_bool("ssh_image_paste", DEFAULT_SSH_IMAGE_PASTE)
 
 
 def load_tmux_config_overlay() -> bool:
-    cfg, data = _load_config()
-    overlay = data.get("tmux_config_overlay", DEFAULT_TMUX_CONFIG_OVERLAY)
-    if not isinstance(overlay, bool):
-        diagnostics.error(handling="exit", reason="invalid_tmux_config_overlay")
-        raise SystemExit(f"Invalid config {cfg}: tmux_config_overlay must be a boolean")
-    return overlay
+    return _load_bool("tmux_config_overlay", DEFAULT_TMUX_CONFIG_OVERLAY)
 
 
 def load_session_restore() -> bool:
-    cfg, data = _load_config()
-    restore = data.get("session_restore", DEFAULT_SESSION_RESTORE)
-    if not isinstance(restore, bool):
-        diagnostics.error(handling="exit", reason="invalid_session_restore")
-        raise SystemExit(f"Invalid config {cfg}: session_restore must be a boolean")
-    return restore
+    return _load_bool("session_restore", DEFAULT_SESSION_RESTORE)
+
+
+def load_session_restore_pane_contents() -> bool:
+    return _load_bool("session_restore_pane_contents", DEFAULT_SESSION_RESTORE_PANE_CONTENTS)
 
 
 def load_hosts() -> list[str]:

@@ -25,7 +25,8 @@ from . import diagnostics, resurrect, tmux
 from .errors import TransientError
 from .config import (
     load_persistent_ssh, load_remote_session_cache_size, load_remote_session_cache_size_per_host,
-    load_session_restore, load_ssh_image_paste, load_timing, load_tmux_config_overlay, remote_tmux_cache_path,
+    load_session_restore, load_session_restore_pane_contents, load_ssh_image_paste, load_timing,
+    load_tmux_config_overlay, remote_tmux_cache_path,
 )
 from .names import INNER_SERVER_SOCKET, SESSION_ID_RE, PaneTarget, Target, WindowTarget, validate_host, validate_session_name
 
@@ -774,7 +775,7 @@ def attach_command(
               else f"new-session -A -s {shlex.quote(target.session)}")
     restore = not attach_only and load_session_restore()
     if restore and target.kind == "local":
-        resurrect.ensure_restored()
+        resurrect.ensure_restored(pane_contents=load_session_restore_pane_contents())
     prefix = shell_join(inner_argv(target.host, '-T', _attach_features()))
     commands = [f"{prefix} {action}"]
     if target.kind == "ssh" and not attach_only and load_ssh_image_paste():
@@ -1034,7 +1035,7 @@ def create(target: Target, *, overlay: bool | None = None) -> None:
     command = inner_argv(target.host, "new-session", "-d", "-s", target.session)
     if target.kind == "local":
         if restore:
-            resurrect.ensure_restored()
+            resurrect.ensure_restored(pane_contents=load_session_restore_pane_contents())
         _run_inner("create", target, command)
         if overlay:
             # Best effort: tmux pre-3.4 rejects newer overlay options, and
