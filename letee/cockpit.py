@@ -536,7 +536,7 @@ def _reconnecting_command(target: Target, status: str = "") -> str:
         return command.replace("while :", "started=$(date +%s); while :").replace(
             '"$dots"; sleep', '"$dots $(($(date +%s)-started))s"; sleep')
     if status == sessions.LETEE_MISSING:
-        return _letee_command("install-remote", target.host, target.session)
+        return _letee_command("install-remote", "--", target.host, target.session)
     return _animated_command(target, "Connection interrupted", "Reconnecting")
 
 

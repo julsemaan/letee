@@ -1864,7 +1864,7 @@ class CockpitLayoutTest(unittest.TestCase):
 
     def test_letee_missing_screen_runs_install_screen(self):
         command = cockpit._reconnecting_command(cockpit.Target("ssh", "work", "dev"), cockpit.sessions.LETEE_MISSING)
-        self.assertEqual(shlex.split(command)[1:], ["-m", "letee", "install-remote", "dev", "work"])
+        self.assertEqual(shlex.split(command)[1:], ["-m", "letee", "install-remote", "--", "dev", "work"])
         self.assertNotIn("Connection interrupted", command)
 
     def test_reconnecting_uses_ascii_spinner_when_requested(self):

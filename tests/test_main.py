@@ -249,6 +249,11 @@ class MainTest(unittest.TestCase):
             self.assertEqual(main(["install-remote", "dev", "work"]), 0)
         install.assert_called_once_with(Target("ssh", "work", "dev"))
 
+    def test_install_remote_accepts_dash_prefixed_session_after_terminator(self):
+        with patch("letee.remote_install.main", return_value=0) as install:
+            self.assertEqual(main(["install-remote", "--", "dev", "-V"]), 0)
+        install.assert_called_once_with(Target("ssh", "-V", "dev"))
+
     def test_toggle_sidebar_dispatches_with_named_server(self):
         with patch("letee.__main__.cockpit.toggle_sidebar", return_value=0) as toggle:
             self.assertEqual(main(["-L", "work", "toggle-sidebar"]), 0)
