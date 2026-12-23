@@ -77,6 +77,7 @@ def tmux(
     capture: bool = False,
     config: Path | None = None,
     timeout: float | None | object = _DEFAULT_TIMEOUT,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     if timeout is _DEFAULT_TIMEOUT:
         timeout = load_timing().local_command_timeout
@@ -86,7 +87,7 @@ def tmux(
     cmd += list(args)
     with diagnostics.operation("tmux.command", timeout=timeout, checked=check) as operation:
         try:
-            proc = subprocess.run(cmd, text=True, capture_output=capture, check=check, timeout=timeout)
+            proc = subprocess.run(cmd, text=True, capture_output=capture, check=check, timeout=timeout, env=env)
         except subprocess.TimeoutExpired as exc:
             diagnostics.error(exc, handling="exit", reason="tmux_timeout")
             raise SystemExit(f"{shlex.join(cmd)} timed out after {timeout:g} seconds") from None

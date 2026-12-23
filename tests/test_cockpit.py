@@ -1430,6 +1430,7 @@ class CockpitLayoutTest(unittest.TestCase):
             patch.object(cockpit, "_install_bindings"),
             patch.object(cockpit, "_enable_clipboard") as enable_clipboard,
             patch.object(cockpit, "_enable_truecolor"),
+            patch.object(cockpit.sessions, "bundle_env", return_value={"PATH": "/bundle:/usr/bin"}),
         ):
             cockpit._build("C-x", 52)
 
@@ -1437,8 +1438,9 @@ class CockpitLayoutTest(unittest.TestCase):
         self.assertIn((("set-option", "-t", "letee", "prefix", "C-x"), {}), calls)
         self.assertIn((("set-option", "-t", "letee", "mouse", "on"), {}), calls)
         self.assertIn((("set-option", "-s", "escape-time", "0"), {}), calls)
-        new_session = next(args for args, _ in calls if args[0] == "new-session")
+        new_session, new_session_kwargs = next(call for call in calls if call[0][0] == "new-session")
         self.assertIn("C-x s  focus/open Sessions", new_session[-1])
+        self.assertEqual(new_session_kwargs["env"], {"PATH": "/bundle:/usr/bin"})
         split = tmux_out.call_args_list[1].args
         self.assertEqual(split[split.index("-l") + 1], "52")
 
