@@ -36,6 +36,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("sidebar", help=argparse.SUPPRESS)
     sub.add_parser("finder", help=argparse.SUPPRESS)
     sub.add_parser("tmux-path", help=argparse.SUPPRESS)
+    install_remote = sub.add_parser("install-remote", help=argparse.SUPPRESS)
+    install_remote.add_argument("host")
+    install_remote.add_argument("session")
     paste = sub.add_parser("paste-bridge", help=argparse.SUPPRESS)
     paste_sub = paste.add_subparsers(dest="paste_action", required=True)
     paste_prepare = paste_sub.add_parser("prepare")
@@ -300,6 +303,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "sidebar":
         from .sidebar import main as sidebar_main
         return sidebar_main()
+    if args.command == "install-remote":
+        from .remote_install import main as remote_install_main
+        return remote_install_main(Target("ssh", args.session, args.host))
     if args.command == "finder":
         from .finder_ui import main as finder_main
         return finder_main()

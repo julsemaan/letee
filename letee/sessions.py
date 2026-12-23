@@ -500,9 +500,17 @@ def ssh_command(*args: str, persistent_ssh: bool | None = None, interactive: boo
 
 INSTALL_URL = "https://raw.githubusercontent.com/julsemaan/letee/main/install.sh"
 INSTALL_COMMAND = f"curl -LsSf {INSTALL_URL} | sh"
+# Download fully before running so a failed curl exits non-zero instead of piping nothing to sh.
+_INSTALL_SCRIPT = f'script=$(curl -LsSf {INSTALL_URL}) && sh -c "$script"'
+INSTALL_REMOTE_COMMAND = f"sh -c {shlex.quote(_INSTALL_SCRIPT)}"
 LETEE_MISSING = "letee missing"
 TMUX_PATH_MARKER = "LETEE_TMUX="
 WARM_MARKER = "LETEE_WARM=1"
+
+
+def install_argv(host: str) -> tuple[str, ...]:
+    """Install (or upgrade) letee on host over an interactive SSH session."""
+    return ssh_command("-t", validate_host(host), INSTALL_REMOTE_COMMAND, interactive=True)
 
 
 def remote_letee_command(*args: str) -> str:

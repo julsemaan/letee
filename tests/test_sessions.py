@@ -53,6 +53,15 @@ class SSHResetTest(unittest.TestCase):
             self.assertTrue(invocation.kwargs["capture_output"])
             self.assertFalse(invocation.kwargs["check"])
 
+    def test_install_argv_runs_installer_over_interactive_ssh(self):
+        argv = sessions.install_argv("dev")
+        self.assertEqual(argv, ssh_command("-t", "dev", sessions.INSTALL_REMOTE_COMMAND, interactive=True))
+        self.assertEqual(argv[-3:], ("-t", "dev", sessions.INSTALL_REMOTE_COMMAND))
+        for option in sessions.INTERACTIVE_OPTIONS:
+            self.assertIn(option, argv)
+        with self.assertRaises(SystemExit):
+            sessions.install_argv("-oProxyCommand=evil")
+
     def test_missing_master_is_normal(self):
         with (
             patch.object(sessions.subprocess, "run", return_value=Mock(

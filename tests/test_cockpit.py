@@ -1864,13 +1864,9 @@ class CockpitLayoutTest(unittest.TestCase):
         self.assertNotIn("ssh:dev:work", command[4])
         self.assertNotIn("tail -f", command[4])
 
-    def test_letee_missing_screen_shows_host_and_install_command(self):
+    def test_letee_missing_screen_runs_install_screen(self):
         command = cockpit._reconnecting_command(cockpit.Target("ssh", "work", "dev"), cockpit.sessions.LETEE_MISSING)
-        text = shlex.split(command)[2]
-        self.assertIn("letee not installed", text)
-        self.assertIn("Install letee on dev", text)
-        self.assertIn(cockpit.sessions.INSTALL_COMMAND, text)
-        self.assertIn("Waiting for letee", command)
+        self.assertEqual(shlex.split(command)[1:], ["-m", "letee", "install-remote", "--", "dev", "work"])
         self.assertNotIn("Connection interrupted", command)
 
     def test_reconnecting_uses_ascii_spinner_when_requested(self):
