@@ -745,7 +745,7 @@ class DiscoverySnapshotTest(unittest.TestCase):
                 self.assertEqual([agent.agent_id for agent in self._pane_agents(records[::-1])], ["a"])
 
     def test_agent_reader_accepts_malformed_started_at_as_missing(self):
-        agents = self._pane_agents([("a", "%1", "not-a-date"), ("b", "%2", 123)])
+        agents = self._pane_agents([("a", "%1", "not-a-date"), ("b", "%2", "0001-01-01T00:00:00+01:00")])
 
         self.assertEqual([agent.agent_id for agent in agents], ["a", "b"])
         self.assertEqual([agent.started_at for agent in agents], [None, None])

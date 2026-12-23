@@ -256,7 +256,10 @@ def _parse_timestamp(value: object) -> datetime:
     timestamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     if timestamp.tzinfo is None:
         raise ValueError("timestamp must include timezone")
-    return timestamp.astimezone(timezone.utc)
+    try:
+        return timestamp.astimezone(timezone.utc)
+    except OverflowError as error:
+        raise ValueError("timestamp out of range") from error
 
 
 def _parse_agent(
