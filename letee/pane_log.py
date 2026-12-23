@@ -193,6 +193,9 @@ def save(run: Run, directory: Path) -> None:
 
 def prepare_restore(directory: Path) -> None:
     """Write the files resurrect's restore.sh replays into each pane, in place of its archive."""
+    # A save from before pane_log has only resurrect's archive, and restore.sh replays it.
+    if not _state_file(directory).exists():
+        return
     (directory / "pane_contents.tar.gz").unlink(missing_ok=True)
     restore = directory / "restore" / "pane_contents"
     for pane_id, entry in _load_state(directory)["panes"].items():

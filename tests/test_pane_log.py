@@ -256,7 +256,10 @@ class RestoreTest(PaneLogTestCase):
         self.assertEqual((restore / "pane-other:3.1").read_text(), f"{R}$ prompt\n{R}")
 
     def test_prepare_restore_without_state_does_nothing(self):
+        archive = self.dir / "pane_contents.tar.gz"
+        archive.write_bytes(b"old")
         pane_log.prepare_restore(self.dir)
+        self.assertTrue(archive.exists())
         self.assertFalse((self.dir / "restore").exists())
 
     def test_forget_removes_scrollback(self):
