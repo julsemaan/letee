@@ -39,6 +39,8 @@ class FakeServer:
         self.panes: dict[str, FakePane] = {}
         self.captures: list[tuple[str, ...]] = []
         self.fail_capture = False
+        # Run before the next capture, as if the pane printed after list-panes.
+        self.before_capture: list = []
 
     def __call__(self, *args, timeout=None):
         if args[0] == "list-panes":
@@ -48,19 +50,31 @@ class FakeServer:
                 rows.append("\t".join((*self.key.split(), pane_id, *counters, str(len(p.history)), str(p.limit),
                                        "1" if p.alternate else "0", str(p.activity), p.target)))
             return subprocess.CompletedProcess(args, 0, "".join(f"{row}\n" for row in rows), "")
-        assert args[:2] == ("capture-pane", "-epJ"), args
         assert timeout == 42
+        if self.before_capture:
+            self.before_capture.pop(0)()
+        counters = ""
+        if args[0] == "display-message":
+            assert args[:3] == ("display-message", "-p", "-t") and args[5] == ";", args
+            assert args[4] == pane_log._COUNTERS
+            p = self.panes[args[3]]
+            counters = "\t".join((str(p.added), str(p.generation)) if p.counters else ("", ""))
+            counters += f"\t{len(p.history)}\n"
+            args = args[6:]
+        assert args[:2] == ("capture-pane", "-epJ"), args
         self.captures.append(args)
         if self.fail_capture:
             return subprocess.CompletedProcess(args, 1, "", "no pane")
         pane = self.panes[args[3]]
         if len(args) == 4:
+            assert not counters
             lines = pane.screen
         else:
+            assert counters
             start, end = int(args[5]), int(args[7])
             assert end == -1
             lines = pane.history[len(pane.history) + start:]
-        return subprocess.CompletedProcess(args, 0, "".join(f"{line}\n" for line in lines), "")
+        return subprocess.CompletedProcess(args, 0, counters + "".join(f"{line}\n" for line in lines), "")
 
 
 class PaneLogTestCase(unittest.TestCase):
@@ -178,6 +192,24 @@ class SaveTest(PaneLogTestCase):
         self.pane.alternate = False
         self.save()
         self.assertEqual(screen.read_text(), f"{R}new\n")
+
+    def test_rows_arriving_after_listing_are_saved_once(self):
+        self.save()
+        self.pane.output("a")
+        self.server.before_capture.append(lambda: self.pane.output("b"))
+        self.assertEqual(self.save(), [("-S", "-1", "-E", "-1"), ("-S", "-2", "-E", "-1"), ()])
+        self.save()
+        self.assertEqual(self.log(), f"{R}a\nb\n")
+        self.assertEqual(self.state()["panes"]["%1"]["added"], 2)
+
+    def test_rows_that_keep_arriving_end_in_full_capture(self):
+        self.pane.output("a")
+        self.save()
+        self.pane.output("b")
+        self.server.before_capture.extend(lambda line=line: self.pane.output(line) for line in "cd")
+        self.save()
+        self.assertEqual(self.log(), f"{R}a\nb\nc\nd\n")
+        self.assertEqual(self.state()["panes"]["%1"]["added"], 4)
 
     def test_failed_capture_drops_pane(self):
         self.pane.output("a")

@@ -13,7 +13,7 @@ tmux-resurrect replays.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -29,8 +29,16 @@ _FIELDS = ("pid", "start_time", "pane_id", "history_added", "history_generation"
            "history_limit", "alternate_on", "window_activity")
 # The target goes last so a tab in a session name cannot shift the other fields.
 _FORMAT = "\t".join(f"#{{{field}}}" for field in _FIELDS) + "\t#{session_name}:#{window_index}.#{pane_index}"
+# Printed in the same tmux command list as a history capture, so they describe the captured rows.
+_COUNTERS = "#{history_added}\t#{history_generation}\t#{history_size}"
+# Rows that keep arriving between listing and capture end in a full capture after this many tries.
+_ATTEMPTS = 3
 # Each capture starts from default attributes, so reset whatever the previous chunk left set.
 _RESET = "\x1b[0m"
+
+
+def _counter(value: str) -> int | None:
+    return int(value) if value else None
 
 
 @dataclass(frozen=True)
@@ -48,7 +56,7 @@ class _Pane:
     @classmethod
     def parse(cls, line: str) -> _Pane:
         pid, start, pane_id, added, generation, size, limit, alternate, activity, target = line.split("\t", len(_FIELDS))
-        return cls(f"{pid} {start}", pane_id, int(added) if added else None, int(generation) if generation else None,
+        return cls(f"{pid} {start}", pane_id, _counter(added), _counter(generation),
                    int(size), int(limit), alternate == "1", int(activity), target)
 
 
@@ -87,33 +95,58 @@ class _Capture:
         self.directory = directory
         self.timeout = load_timing().session_restore_timeout
 
-    def capture(self, pane: _Pane, *range_args: str) -> str | None:
-        result = self.run("capture-pane", "-epJ", "-t", pane.id, *range_args, timeout=self.timeout)
-        return _RESET + result.stdout if result.returncode == 0 else None
+    def capture(self, pane: _Pane, *range_args: str, before: tuple[str, ...] = ()) -> str | None:
+        result = self.run(*before, "capture-pane", "-epJ", "-t", pane.id, *range_args, timeout=self.timeout)
+        return result.stdout if result.returncode == 0 else None
 
-    def history(self, pane: _Pane, rows: int) -> str | None:
-        return self.capture(pane, "-S", f"-{rows}", "-E", "-1") if rows else ""
+    def screen(self, pane: _Pane) -> str | None:
+        text = self.capture(pane)
+        return None if text is None else _RESET + text
+
+    def history(self, pane: _Pane, rows: int) -> tuple[str, _Pane] | None:
+        """Capture the bottom `rows` history rows, with the pane's counters as of that capture."""
+        text = self.capture(pane, "-S", f"-{rows}", "-E", "-1",
+                            before=("display-message", "-p", "-t", pane.id, _COUNTERS, ";"))
+        if text is None:
+            return None
+        counters, _, text = text.partition("\n")
+        added, generation, size = counters.split("\t")
+        current = replace(pane, added=_counter(added), generation=_counter(generation), history_size=int(size))
+        return _RESET + text, current
+
+    def new_history(self, pane: _Pane, entry: dict | None) -> tuple[str, bool, _Pane] | None:
+        """Return the rows to save, whether they replace the log, and the pane as of the capture."""
+        for attempt in range(_ATTEMPTS):
+            delta = pane.added - entry["added"] if entry and pane.added is not None else None
+            fresh = (delta is None or pane.generation != entry["generation"] or delta > pane.history_size
+                     or attempt == _ATTEMPTS - 1)
+            rows = pane.history_size if fresh else delta
+            if not rows:
+                return "", fresh, pane
+            captured = self.history(pane, rows)
+            if captured is None:
+                return None
+            text, current = captured
+            # The delta came from an older listing; recompute it if rows arrived since.
+            if fresh or (current.added, current.generation) == (pane.added, pane.generation):
+                return text, fresh, current
+            pane = current
 
     def save_pane(self, pane: _Pane, entry: dict | None) -> dict | None:
         """Bring one pane's files up to date and return its new state, or None if it vanished."""
         log = _pane_file(self.directory, pane.id, "log")
         screen = _pane_file(self.directory, pane.id, "screen")
-        delta = pane.added - entry["added"] if entry and pane.added is not None else None
-        if delta is None or pane.generation != entry["generation"] or delta > pane.history_size:
-            text = self.history(pane, pane.history_size)
-            if text is None:
-                return None
+        captured = self.new_history(pane, entry)
+        if captured is None:
+            return None
+        text, fresh, pane = captured
+        if fresh:
             _write_atomic(log, text)
             log_lines = text.count("\n")
             screen.unlink(missing_ok=True)
-            fresh = True
         else:
             log_lines = entry["log_lines"]
-            fresh = False
-            if delta:
-                text = self.history(pane, delta)
-                if text is None:
-                    return None
+            if text:
                 with log.open("a") as handle:
                     handle.write(text)
                 log_lines += text.count("\n")
@@ -122,7 +155,7 @@ class _Capture:
                     log_lines = pane.limit
         now = int(time.time())
         if not pane.alternate and (fresh or pane.activity >= entry["at"]):
-            text = self.capture(pane)
+            text = self.screen(pane)
             if text is None:
                 return None
             # Like resurrect, drop trailing empty rows below the cursor.
