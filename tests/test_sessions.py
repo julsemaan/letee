@@ -55,8 +55,8 @@ class SSHResetTest(unittest.TestCase):
 
     def test_install_argv_runs_installer_over_interactive_ssh(self):
         argv = sessions.install_argv("dev")
-        self.assertEqual(argv, ssh_command("-t", "dev", sessions.INSTALL_COMMAND, interactive=True))
-        self.assertEqual(argv[-3:], ("-t", "dev", sessions.INSTALL_COMMAND))
+        self.assertEqual(argv, ssh_command("-t", "dev", sessions.INSTALL_REMOTE_COMMAND, interactive=True))
+        self.assertEqual(argv[-3:], ("-t", "dev", sessions.INSTALL_REMOTE_COMMAND))
         for option in sessions.INTERACTIVE_OPTIONS:
             self.assertIn(option, argv)
         with self.assertRaises(SystemExit):
