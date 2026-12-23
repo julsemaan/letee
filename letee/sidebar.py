@@ -544,14 +544,16 @@ class SessionReconciler:
             _, source = self._pending.pop(target)
         if not operations.is_current(result):
             return
-        if result.effect.kind in ("switch", "add_switch", "create") and not result.error and not result.stale_navigation:
+        succeeded = not result.error and not result.stale_navigation
+        overlay = _overlay_status(result.effect) is not None or result.effect.kind == "show_unavailable"
+        if result.effect.kind in ("switch", "add_switch", "create") and succeeded and not overlay:
             # respawn-pane confirms launch, not asynchronous session creation.
             timing = load_timing()
             timeout = timing.ssh_auth_timeout if target.kind == "ssh" else timing.local_command_timeout
             completed_at = result.completed_at if result.completed_at is not None else time.monotonic()
             self._awaiting_discovery[target] = (completed_at, completed_at + timeout)
             self._shared_launch_id = result.launch_id
-        if result.effect.kind in ("show_reconnecting", "show_unavailable") and not result.error and not result.stale_navigation:
+        if overlay and succeeded:
             # Overlays replace the starting attachment, so discovery need not wait for it.
             self._awaiting_discovery.pop(target, None)
         if source is None or not result.effect.automatic or result.effect.kind not in ("switch", "ensure_created"):
@@ -652,6 +654,13 @@ def _sync_active_session(
     return interrupted if interrupted == target else None
 
 
+def _overlay_status(effect: Effect) -> str | None:
+    """Status of the reconnecting screen an effect leaves in the right pane, if any."""
+    if effect.kind == "show_reconnecting" or operations.installs_letee(effect):
+        return effect.message
+    return None
+
+
 def _reconcile_active_session_effect(
     unavailable_target_shown: Target | None,
     result: EffectResult,
@@ -669,6 +678,7 @@ def _reconcile_active_session_effect(
     if isinstance(target, PaneTarget):
         target = target.target
     navigation = result.effect.kind in ("switch", "add_switch", "switch_pane")
+    overlay = _overlay_status(result.effect)
     if result.effect.automatic:
         diagnostics.log(
             "restoration_result", **_trace_effect(result.effect),
@@ -682,11 +692,11 @@ def _reconcile_active_session_effect(
             completed = result.completed_at if now is None else now
             with diagnostics.get_diagnostics().context(action_id=result.action_id, input_id=result.input_id):
                 retry.failed(target, time.monotonic() if completed is None else completed)
-        elif not result.effect.automatic and (navigation or result.effect.kind == "show_reconnecting"):
+        elif not result.effect.automatic and (navigation or overlay is not None):
             retry.reset()
-        if not result.error and (navigation or result.effect.kind in ("show_reconnecting", "show_unavailable")):
+        if not result.error and (navigation or overlay is not None or result.effect.kind == "show_unavailable"):
             # Record which status the screen shows so _sync_active_session can refresh it.
-            retry.overlay = result.effect.message if result.effect.kind == "show_reconnecting" else None
+            retry.overlay = overlay
         elif result.error and navigation and not result.effect.automatic:
             # A failed manual switch replaces the screen with the unavailable view.
             retry.overlay = None
@@ -694,7 +704,7 @@ def _reconcile_active_session_effect(
         return None
     if (
         result.error
-        or (not result.effect.automatic and result.effect.kind != "show_reconnecting")
+        or (not result.effect.automatic and overlay is None)
     ):
         if (
             result.error
@@ -710,7 +720,7 @@ def _reconcile_active_session_effect(
     target = result.effect.target
     if not isinstance(target, Target):
         return unavailable_target_shown
-    if result.effect.kind in ("show_reconnecting", "show_unavailable"):
+    if overlay is not None or result.effect.kind == "show_unavailable":
         return target
     if result.effect.kind == "switch":
         return None
@@ -739,12 +749,14 @@ def _entries(snapshot: SessionSnapshot, favorites: list[Target] | None = None) -
     ]
 
 
+def _addable(source: SourceSnapshot | None) -> bool:
+    # Sessions on a host without letee are added now and created after installing letee.
+    return source is not None and (source.available or source.status == sessions.LETEE_MISSING)
+
+
 def _available_locations(snapshot: SessionSnapshot) -> list[tuple[str, str]]:
     locations = [("localhost", "")] if snapshot.local.available else []
-    locations.extend(
-        (host, host) for host, source in snapshot.remotes.items()
-        if source is not None and source.available
-    )
+    locations.extend((host, host) for host, source in snapshot.remotes.items() if _addable(source))
     return locations
 
 
@@ -782,7 +794,7 @@ def _search_entries(
     source = snapshot.local if host == "" else snapshot.remotes.get(host)
     if source is None:
         return [Entry("connecting…", "unavailable", host=host)]
-    if not source.available:
+    if not _addable(source):
         label = source.status or (f"reconnecting…: {_unavailable_reason(source)}" if source.error else "reconnecting…")
         return [Entry(label, "unavailable", host=host)]
     needle = filter_text.lower()
@@ -848,7 +860,7 @@ def _add_entries(
     if not snapshot.local.available:
         entries.append(Entry(f"localhost: {_unavailable_reason(snapshot.local)}", "unavailable", host=""))
     for remote_host, source in snapshot.remotes.items():
-        if source is None or not source.available:
+        if not _addable(source):
             # Selectable so a broken or mistyped host can be inspected and removed.
             entries.append(Entry(f"{remote_host}: {_unavailable_reason(source)}", "host_unavailable", host=remote_host))
     if not any(entry.kind == "location" for entry in entries):
@@ -5075,7 +5087,9 @@ def run(stdscr: curses.window) -> None:
                 if entry.kind == "create":
                     host = state.creation_host or ""
                     target = Target("local", entry.label) if host == "" else Target("ssh", entry.label, host)
-                    effect = Effect("create", target)
+                    source = poller.snapshot.remotes.get(host) if host else None
+                    status = sessions.LETEE_MISSING if source is not None and source.status == sessions.LETEE_MISSING else ""
+                    effect = Effect("create", target, message=status)
                 elif entry.kind == "location":
                     _select_location(state, entry.host or "")
                     sync_cursor()

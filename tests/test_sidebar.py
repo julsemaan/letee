@@ -395,6 +395,30 @@ class SessionReconcilerTest(OperationTestCase):
                                   attachment_failed=True, restoration_retry=retry)
         self.assertEqual(retry.overlay, "letee missing")
 
+    @patch.object(sidebar, "load_timing", return_value=config.Timing())
+    def test_create_on_letee_missing_host_keeps_install_screen_until_letee_is_installed(self, _load_timing):
+        target = Target("ssh", "new", "dev")
+        bare = replace(source("ssh", host="dev", available=False, error="letee is not installed"), status="letee missing")
+        result = sidebar.EffectResult(sidebar.Effect("create", target, message="letee missing"), (target,), completed_at=0)
+        retry = sidebar.RestorationRetry()
+        marker = sidebar._reconcile_active_session_effect(None, result, retry=retry, now=0)
+        self.assertEqual((marker, retry.overlay), (target, "letee missing"))
+        self.reconciler.observe(result)
+        submitted = []
+        data = snapshot(remotes={"dev": bare})
+        for now in (1, 2):
+            marker = sidebar._sync_active_session(
+                target, data, marker, lambda effect: submitted.append(effect) or True, retry=retry, now=now,
+            )
+            self.reconciler.reconcile((target,), target, data, self.submit, now, restoration_retry=retry)
+        self.assertEqual((submitted, marker), ([], target))
+        self.submit.assert_not_called()
+        # Once installed, discovery sees the host without the session and creates it right away.
+        self.reconciler.reconcile((target,), target, snapshot(remotes={"dev": source("ssh", host="dev")}),
+                                  self.submit, 3, restoration_retry=retry)
+        self.assertEqual(self.submit.call_args.args[0].kind, "switch")
+        self.assertEqual(self.submit.call_args.args[0].target, target)
+
     @patch.object(sidebar.cockpit, "startup_deadline", return_value=None)
     def test_reconciliation_does_not_read_startup_marker(self, read_marker):
         target = Target("local", "work")
@@ -3790,6 +3814,28 @@ class AddFlowTest(OperationTestCase):
         labels = [entry.label for entry in sidebar._add_entries("location", "", snapshot, []) if entry.kind == "host_unavailable"]
         self.assertEqual(labels, ["auth: auth failed", "slow: timed out", "odd: boom", "bare: unavailable", "notmux: tmux missing"])
 
+    def test_letee_missing_host_is_a_plain_location(self):
+        bare = replace(source("ssh", host="dev", available=False, error="letee is not installed"), status="letee missing")
+        data = snapshot(remotes={"dev": bare, "auth": source("ssh", host="auth", available=False, error="Permission denied")})
+        entries = sidebar._add_entries("location", "", data, [])
+        self.assertEqual(
+            [(entry.label, entry.kind) for entry in entries],
+            [("Select a location", "section"), ("localhost", "location"), ("dev", "location"),
+             ("auth: auth failed", "host_unavailable"), ("add host", "add_host")],
+        )
+
+    def test_letee_missing_host_search_offers_create(self):
+        bare = replace(source("ssh", host="dev", available=False, error="letee is not installed"), status="letee missing")
+        data = snapshot(remotes={"dev": bare})
+        self.assertEqual(
+            [(entry.label, entry.kind) for entry in sidebar._search_entries("dev", "", data, [])],
+            [("No sessions", "empty"), ("Type a session name to create", "hint")],
+        )
+        self.assertEqual(
+            [(entry.label, entry.kind) for entry in sidebar._search_entries("dev", "new", data, [])],
+            [("new", "create")],
+        )
+
     def test_add_title_renders_back_and_returns_hit_column(self):
         screen = FakeScreen(size=(6, 40))
 
@@ -4496,6 +4542,44 @@ class AddRunLoopTest(OperationTestCase):
 
         create.assert_called_once_with(Target("local", "new"))
         save.assert_called_once_with([Target("local", "new")])
+
+    def test_create_on_letee_missing_host_tracks_and_shows_install_screen(self):
+        bare = replace(source("ssh", host="dev", available=False, error="letee is not installed"), status="letee missing")
+        target = Target("ssh", "new", "dev")
+        with (
+            patch("letee.config.load_session_restore", return_value=True),
+            patch("letee.sidebar.sessions.create") as create,
+            patch("letee.sidebar.sessions.remote_state") as remote_state,
+            patch("letee.sidebar.sessions.restore_remote") as restore_remote,
+            patch("letee.config.save_sessions") as save,
+            patch("letee.sidebar.cockpit.switch") as switch,
+            patch("letee.sidebar.cockpit.switch_reconnecting") as switch_reconnecting,
+        ):
+            self._run_add_flow(
+                [curses.KEY_F11, curses.KEY_DOWN, curses.KEY_ENTER, *map(ord, "new"), curses.KEY_ENTER, STOP],
+                snapshot(remotes={"dev": bare}),
+            )
+
+        for mock in (create, remote_state, restore_remote, switch):
+            mock.assert_not_called()
+        save.assert_called_once_with([target])
+        self.assertEqual(switch_reconnecting.call_args.args, (target, "letee missing"))
+
+    def test_create_on_reachable_host_creates_the_session(self):
+        with (
+            patch("letee.sidebar.sessions.create") as create,
+            patch("letee.config.save_sessions"),
+            patch("letee.sidebar.sessions.attach_command", return_value="attach"),
+            patch("letee.sidebar.cockpit.switch"),
+            patch("letee.sidebar.cockpit.switch_reconnecting") as switch_reconnecting,
+        ):
+            self._run_add_flow(
+                [curses.KEY_F11, curses.KEY_DOWN, curses.KEY_ENTER, *map(ord, "new"), curses.KEY_ENTER, STOP],
+                snapshot(remotes={"dev": source("ssh", host="dev")}),
+            )
+
+        create.assert_called_once_with(Target("ssh", "new", "dev"))
+        switch_reconnecting.assert_not_called()
 
     def test_enter_on_untracked_match_tracks_and_switches_without_creating(self):
         with (

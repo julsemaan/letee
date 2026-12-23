@@ -544,6 +544,22 @@ class OperationsTest(unittest.TestCase):
         show.assert_called_once_with(target, "letee missing")
         self.assertEqual(switch.call_args.args, (target, "letee missing"))
 
+    def test_create_on_letee_missing_host_only_tracks_and_shows_install_screen(self):
+        target = Target("ssh", "new", "dev")
+        with patch.object(config, "load_session_restore", return_value=True), \
+             patch.object(operations.sessions, "create") as create, \
+             patch.object(operations.sessions, "remote_state") as remote_state, \
+             patch.object(operations.sessions, "restore_remote") as restore_remote, \
+             patch.object(cockpit, "switch") as switch, \
+             patch.object(cockpit, "switch_reconnecting") as switch_reconnecting:
+            result = operations.perform(operations.Effect("create", target, message=operations.sessions.LETEE_MISSING), ())
+        self.assertFalse(result.error)
+        for mock in (create, remote_state, restore_remote, switch):
+            mock.assert_not_called()
+        self.assertEqual(config.load_sessions(), [self.work, target])
+        self.assertEqual(switch_reconnecting.call_args.args, (target, "letee missing"))
+        self.assertEqual(switch_reconnecting.call_args.kwargs, {"launch_id": result.launch_id})
+
     def test_same_target_relaunch_invalidates_old_overlay(self):
         with patch.object(cockpit, "current_target", return_value=self.work), patch.object(cockpit, "switch"), patch.object(cockpit, "show_unavailable") as overlay:
             first = operations.perform(operations.Effect("switch", self.work), ())
