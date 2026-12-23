@@ -264,9 +264,11 @@ class RestoreTest(PaneLogTestCase):
 
     def test_forget_removes_scrollback(self):
         self.save()
+        pane_log.prepare_restore(self.dir)
         (self.dir / "pane_contents.tar.gz").write_bytes(b"old")
         pane_log.forget(self.dir)
-        self.assertEqual(list(self.dir.iterdir()), [])
+        self.assertEqual(list(self.dir.iterdir()), [self.dir / "restore"])
+        self.assertEqual(list((self.dir / "restore").iterdir()), [])
 
 
 if __name__ == "__main__":

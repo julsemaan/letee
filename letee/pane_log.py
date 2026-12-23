@@ -191,13 +191,17 @@ def save(run: Run, directory: Path) -> None:
             path.unlink()
 
 
+def _restore_contents_dir(directory: Path) -> Path:
+    return directory / "restore" / "pane_contents"
+
+
 def prepare_restore(directory: Path) -> None:
     """Write the files resurrect's restore.sh replays into each pane, in place of its archive."""
     # A save from before pane_log has only resurrect's archive, and restore.sh replays it.
     if not _state_file(directory).exists():
         return
     (directory / "pane_contents.tar.gz").unlink(missing_ok=True)
-    restore = directory / "restore" / "pane_contents"
+    restore = _restore_contents_dir(directory)
     for pane_id, entry in _load_state(directory)["panes"].items():
         log = _pane_file(directory, pane_id, "log")
         screen = _pane_file(directory, pane_id, "screen")
@@ -212,4 +216,5 @@ def prepare_restore(directory: Path) -> None:
 def forget(directory: Path) -> None:
     """Drop all saved scrollback."""
     shutil.rmtree(panes_dir(directory), ignore_errors=True)
+    shutil.rmtree(_restore_contents_dir(directory), ignore_errors=True)
     (directory / "pane_contents.tar.gz").unlink(missing_ok=True)
