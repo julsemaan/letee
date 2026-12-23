@@ -255,6 +255,16 @@ class RestoreTest(PaneLogTestCase):
         self.assertEqual((restore / "pane-work:1.0").read_text(), f"b\n{R}c\n{R}$ prompt\n{R}")
         self.assertEqual((restore / "pane-other:3.1").read_text(), f"{R}$ prompt\n{R}")
 
+    def test_prepare_restore_drops_stale_files(self):
+        self.save()
+        restore = self.dir / "restore" / "pane_contents"
+        restore.mkdir(parents=True)
+        stale = restore / "pane-gone:9.0"
+        stale.write_text("old")
+        pane_log.prepare_restore(self.dir)
+        self.assertFalse(stale.exists())
+        self.assertTrue((restore / "pane-work:1.0").exists())
+
     def test_prepare_restore_without_state_does_nothing(self):
         archive = self.dir / "pane_contents.tar.gz"
         archive.write_bytes(b"old")

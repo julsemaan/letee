@@ -202,6 +202,8 @@ def prepare_restore(directory: Path) -> None:
         return
     (directory / "pane_contents.tar.gz").unlink(missing_ok=True)
     restore = _restore_contents_dir(directory)
+    # An interrupted restore leaves its files behind, and restore.sh would replay them.
+    shutil.rmtree(restore, ignore_errors=True)
     for pane_id, entry in _load_state(directory)["panes"].items():
         log = _pane_file(directory, pane_id, "log")
         screen = _pane_file(directory, pane_id, "screen")
