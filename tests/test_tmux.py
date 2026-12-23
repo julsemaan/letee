@@ -96,6 +96,11 @@ class TmuxTests(unittest.TestCase):
             tmux("list-sessions", timeout=9)
             self.assertEqual(run.call_args.kwargs["timeout"], 9)
 
+    def test_env_reaches_subprocess(self):
+        with patch("letee.tmux.subprocess.run") as run:
+            tmux("list-sessions", env={"PATH": "/bundle"})
+        self.assertEqual(run.call_args.kwargs["env"], {"PATH": "/bundle"})
+
     def test_named_server_selects_prefixed_socket(self):
         set_server("work")
         with patch("letee.tmux.subprocess.run") as run:
@@ -112,7 +117,7 @@ class TmuxTests(unittest.TestCase):
 
         run.assert_called_once_with(
             [TMUX_MODULE.tmux_executable(), "-L", "letee@v1", "display-menu"],
-            text=True, capture_output=False, check=True, timeout=None,
+            text=True, capture_output=False, check=True, timeout=None, env=None,
         )
 
     def test_timeout_exits_with_command_without_chained_exception(self):

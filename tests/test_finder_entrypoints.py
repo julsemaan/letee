@@ -53,7 +53,7 @@ class FinderEntrypointsTest(unittest.TestCase):
              "-b", "rounded", "-s", "fg=default,bg=default", "-S", "fg=colour30",
              "-w", "100", "-h", "30", "-x", "C", "-y", "C",
              shlex.join([sys.executable, "-m", "letee", "-L", "work", "finder"])],
-            text=True, capture_output=False, check=False, timeout=None,
+            text=True, capture_output=False, check=False, timeout=None, env=None,
         ))
         lookup.assert_called_once_with()
         self.assertEqual(run.call_args_list[1].args[0],

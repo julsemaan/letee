@@ -676,7 +676,8 @@ def _build(prefix: str, sidebar_width: int) -> None:
         parking.invalidate()
         tmux.tmux("kill-window", "-t", TARGET, check=False)
     if tmux.tmux("has-session", "-t", tmux.SESSION, check=False).returncode != 0:
-        tmux.tmux("new-session", "-d", "-s", tmux.SESSION, "-n", tmux.WINDOW, help_cmd, config=wrapper)
+        tmux.tmux("new-session", "-d", "-s", tmux.SESSION, "-n", tmux.WINDOW, help_cmd, config=wrapper,
+                  env=sessions.bundle_env())
     else:
         if not exists:
             parking.invalidate()

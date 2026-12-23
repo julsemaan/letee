@@ -166,3 +166,44 @@ class OverlayGestureTest(unittest.TestCase):
                     client.close()
                 tmux("kill-server")
         self.assertEqual(set(live.iterdir()) if live.exists() else set(), before)
+
+    def test_right_click_menus_stay_open(self):
+        live = Path(os.environ.get("TMUX_TMPDIR", "/tmp")) / f"tmux-{os.getuid()}"
+        before = set(live.iterdir()) if live.exists() else set()
+        with tempfile.TemporaryDirectory() as directory:
+            argv = [str(TMUX_TEST_BIN), "-S", str(Path(directory) / "letee.inner")]
+            # run-shell must call the same tmux binary as the server under test.
+            path = os.pathsep.join([os.path.dirname(TMUX_TEST_BIN), os.environ.get("PATH", "")])
+            env = {**os.environ, "TMUX_TMPDIR": directory, "PATH": path}
+            env.pop("TMUX", None)
+
+            def tmux(*args):
+                return subprocess.run([*argv, *args], env=env, check=True,
+                                      capture_output=True, text=True, timeout=5).stdout
+
+            def menu_keys():
+                return "\n".join(line for line in tmux("list-keys", "-T", "root").splitlines()
+                                 if "MouseDown3" in line)
+
+            def all_open(keys):
+                return keys.count("display-menu ") == keys.count("display-menu -O ")
+
+            tmux("-f", "/dev/null", "new-session", "-d", "-s", "scratch")
+            try:
+                defaults = menu_keys()
+                self.assertIn("display-menu ", defaults)
+                tmux("source-file", str(OVERLAY_FILE))
+                tmux("source-file", str(OVERLAY_FILE))
+                # The rewrite runs as a background job; wait until it settles.
+                keys, deadline = menu_keys(), time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    time.sleep(0.1)
+                    previous, keys = keys, menu_keys()
+                    if keys == previous and all_open(keys):
+                        break
+                self.assertTrue(all_open(keys), keys)
+                self.assertNotIn("-O -O", keys)
+                self.assertEqual(keys.replace("display-menu -O ", "display-menu "), defaults)
+            finally:
+                tmux("kill-server")
+        self.assertEqual(set(live.iterdir()) if live.exists() else set(), before)
