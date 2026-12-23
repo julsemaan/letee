@@ -21,7 +21,8 @@ class Effect:
     ]
     target: Target | PaneTarget | None = None
     favorites: tuple[Target, ...] | None = None
-    # Free text: a status message, new session name, or show_reconnecting's target status.
+    # Free text: a status message, new session name, show_reconnecting's target status,
+    # or LETEE_MISSING on a create that only saves the session and shows the install screen.
     message: str = ""
     automatic: bool = False
     recovery_launch: str | None = field(default=None, compare=False)
@@ -141,7 +142,13 @@ def effect_error(effect: Effect, error: BaseException) -> str:
     return message
 
 
+def installs_letee(effect: Effect) -> bool:
+    return effect.kind == "create" and effect.message == sessions.LETEE_MISSING
+
+
 def needs_remote_recovery(effect: Effect) -> bool:
+    if installs_letee(effect):
+        return False
     target = effect.target.target if isinstance(effect.target, PaneTarget) else effect.target
     if isinstance(target, Target) and effect.kind != "create":
         try:
@@ -239,6 +246,15 @@ def perform(effect: Effect, favorites: tuple[Target, ...] = (), *, raise_errors:
         return EffectResult(effect, fallback, effect_error(effect, error), launch_id=launch_identity())
 
 
+def _show_reconnecting(state: dict, target: Target, status: str) -> None:
+    """Navigate to target's reconnecting screen; a status screen has no attachment to wait for."""
+    _advance(state, explicit=target)
+    cockpit.switch_reconnecting(target, status, launch_id=state["launch"])
+    deadline = cockpit.startup_deadline(target)
+    if deadline is not None:
+        cockpit.clear_startup(target, deadline)
+
+
 def _perform_unlocked(
     effect: Effect, favorites: tuple[Target, ...], state: dict, *,
     raise_errors: bool = False, remote_exists: bool = False, inline_remote: bool = False,
@@ -278,6 +294,12 @@ def _perform_unlocked(
                 legacy_attach = True
         planned = planned_favorites(effect, favorites)
         if effect.kind in ("switch", "add_switch", "switch_pane", "create") and isinstance(target, Target):
+            if installs_letee(effect):
+                # Discovery creates the session once letee is installed.
+                if planned != favorites:
+                    config.save_sessions(list(planned))
+                _show_reconnecting(state, target, sessions.LETEE_MISSING)
+                return result()
             if effect.kind == "create":
                 if effect.recovery_launch is None:
                     sessions.create(target)
@@ -367,15 +389,12 @@ def _perform_unlocked(
                 finally:
                     if active:
                         reset = cockpit.reset_to_help(target)
+        elif effect.kind == "show_reconnecting" and not effect.automatic and isinstance(target, Target):
+            _show_reconnecting(state, target, effect.message)
         elif effect.kind in ("show_reconnecting", "show_unavailable") and isinstance(target, Target):
             deadline = cockpit.startup_deadline(target)
             if effect.kind == "show_reconnecting":
-                if effect.automatic:
-                    cockpit.show_reconnecting(target, effect.message)
-                else:
-                    _advance(state, explicit=target)
-                    cockpit.switch_reconnecting(target, effect.message, launch_id=state["launch"])
-                    deadline = cockpit.startup_deadline(target)
+                cockpit.show_reconnecting(target, effect.message)
             else:
                 cockpit.show_unavailable(target)
             if deadline is not None:
