@@ -639,7 +639,7 @@ class DiscoverySnapshotTest(unittest.TestCase):
         self.assertEqual(snapshot.bells, frozenset({Target("local", "work"), Target("ssh", "chat", "dev")}))
 
     def test_agent_reader_correlates_exact_socket_and_pane_and_normalizes_state(self):
-        pane = PaneTarget(Target("local", "work"), "@1", "%1", "/tmp/a")
+        panes = tuple(PaneTarget(Target("local", "work"), "@1", f"%{index}", "/tmp/a") for index in range(1, 5))
         other = PaneTarget(Target("local", "other"), "@2", "%1", "/tmp/b")
         now = datetime(2026, 6, 20, 16, 45, 30, tzinfo=timezone.utc)
 
@@ -656,12 +656,12 @@ class DiscoverySnapshotTest(unittest.TestCase):
             return payload
 
         agents = _read_agents(
-            (pane, other),
+            (*panes, other),
             [
-                record("b", state="future-state"),
+                record("b", pane_id="%2", state="future-state"),
                 record("a", state=None),
-                record("dict", state={}),
-                record("list", state=[]),
+                record("dict", pane_id="%3", state={}),
+                record("list", pane_id="%4", state=[]),
                 record("wrong", socket_path="/tmp/missing"),
                 record("stale", age="2026-06-20T16:44:00Z"),
             ],
@@ -676,24 +676,24 @@ class DiscoverySnapshotTest(unittest.TestCase):
         )
 
     def test_agent_reader_prefers_valid_task_timestamp_and_ignores_malformed_optional_timestamp(self):
-        pane = PaneTarget(Target("local", "work"), "@1", "%1", "/tmp/a")
+        panes = tuple(PaneTarget(Target("local", "work"), "@1", pane_id, "/tmp/a") for pane_id in ("%1", "%2"))
         now = datetime(2026, 6, 20, 16, 45, 30, tzinfo=timezone.utc)
 
-        def record(agent_id, timestamp):
+        def record(agent_id, pane_id, timestamp):
             return {
                 "schema_version": "agent-status/v1alpha1",
                 "agent_id": agent_id,
                 "agent_name": "pi",
                 "runtime": {"lifecycle": "running", "updated_at": "2026-06-20T16:45:00Z"},
                 "task": {"state": "working", "status_timestamp": timestamp},
-                "x_meta": {"tmux_socket": "/tmp/a", "tmux_pane": "%1"},
+                "x_meta": {"tmux_socket": "/tmp/a", "tmux_pane": pane_id},
             }
 
         agents = {
             agent.agent_id: agent
             for agent in _read_agents(
-                (pane,),
-                [record("valid", "2026-06-20T16:45:12Z"), record("malformed", "not-a-date")],
+                panes,
+                [record("valid", "%1", "2026-06-20T16:45:12Z"), record("malformed", "%2", "not-a-date")],
                 now,
             )
         }
@@ -701,6 +701,54 @@ class DiscoverySnapshotTest(unittest.TestCase):
         self.assertEqual(agents["valid"].task_status_timestamp, datetime(2026, 6, 20, 16, 45, 12, tzinfo=timezone.utc))
         self.assertEqual(agents["malformed"].task_status_timestamp, None)
         self.assertEqual(agents["malformed"].activity_timestamp, agents["malformed"].runtime_updated_at)
+
+    def _pane_agents(self, records):
+        panes = tuple(PaneTarget(Target("local", "work"), "@1", pane_id, "/tmp/a") for pane_id in ("%1", "%2"))
+        now = datetime(2026, 6, 20, 16, 45, 30, tzinfo=timezone.utc)
+
+        def record(agent_id, pane_id, started_at=None):
+            runtime = {"lifecycle": "running", "updated_at": "2026-06-20T16:45:00Z"}
+            if started_at is not None:
+                runtime["started_at"] = started_at
+            return {
+                "schema_version": "agent-status/v1alpha1",
+                "agent_id": agent_id,
+                "agent_name": "pi",
+                "runtime": runtime,
+                "x_meta": {"tmux_socket": "/tmp/a", "tmux_pane": pane_id},
+            }
+
+        return _read_agents(panes, [record(*args) for args in records], now)
+
+    def test_agent_reader_keeps_earliest_started_agent_per_pane(self):
+        agents = self._pane_agents([
+            ("child", "%1", "2026-06-20T16:40:00Z"),
+            ("parent", "%1", "2026-06-20T16:30:00Z"),
+            ("other", "%2", "2026-06-20T16:44:00Z"),
+        ])
+
+        self.assertEqual([agent.agent_id for agent in agents], ["parent", "other"])
+        self.assertEqual(agents[0].started_at, datetime(2026, 6, 20, 16, 30, tzinfo=timezone.utc))
+
+    def test_agent_reader_prefers_agent_with_started_at(self):
+        agents = self._pane_agents([("a-legacy", "%1"), ("z-current", "%1", "2026-06-20T16:30:00Z")])
+
+        self.assertEqual([agent.agent_id for agent in agents], ["z-current"])
+
+    def test_agent_reader_breaks_started_at_ties_by_agent_id(self):
+        for records in (
+            [("b", "%1", "2026-06-20T16:30:00Z"), ("a", "%1", "2026-06-20T16:30:00Z")],
+            [("b", "%1"), ("a", "%1")],
+        ):
+            with self.subTest(records=records):
+                self.assertEqual([agent.agent_id for agent in self._pane_agents(records)], ["a"])
+                self.assertEqual([agent.agent_id for agent in self._pane_agents(records[::-1])], ["a"])
+
+    def test_agent_reader_accepts_malformed_started_at_as_missing(self):
+        agents = self._pane_agents([("a", "%1", "not-a-date"), ("b", "%2", "0001-01-01T00:00:00+01:00")])
+
+        self.assertEqual([agent.agent_id for agent in agents], ["a", "b"])
+        self.assertEqual([agent.started_at for agent in agents], [None, None])
 
     def test_ssh_command_uses_shared_keepalive_with_optional_persistence(self):
         timing = load_timing()

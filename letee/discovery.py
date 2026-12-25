@@ -82,6 +82,7 @@ class AgentEntry:
     task_state: str | None
     runtime_updated_at: datetime | None = None
     task_status_timestamp: datetime | None = None
+    started_at: datetime | None = None
 
     @property
     def activity_timestamp(self) -> datetime | None:
@@ -255,7 +256,10 @@ def _parse_timestamp(value: object) -> datetime:
     timestamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     if timestamp.tzinfo is None:
         raise ValueError("timestamp must include timezone")
-    return timestamp.astimezone(timezone.utc)
+    try:
+        return timestamp.astimezone(timezone.utc)
+    except OverflowError as error:
+        raise ValueError("timestamp out of range") from error
 
 
 def _parse_agent(
@@ -297,7 +301,17 @@ def _parse_agent(
     except (TypeError, ValueError):
         counts["invalid_task_timestamp"] = counts.get("invalid_task_timestamp", 0) + 1
         task_timestamp = None
-    return AgentEntry(pane, agent_id, agent_name, state, updated, task_timestamp)
+    try:
+        started_at = _parse_timestamp(runtime["started_at"]) if "started_at" in runtime else None
+    except (TypeError, ValueError):
+        counts["invalid_started_at"] = counts.get("invalid_started_at", 0) + 1
+        started_at = None
+    return AgentEntry(pane, agent_id, agent_name, state, updated, task_timestamp, started_at)
+
+
+def _pane_owner_key(agent: AgentEntry) -> tuple[bool, datetime, str]:
+    # Only one program is interactive per pane, so the earliest-started agent owns it.
+    return (agent.started_at is None, agent.started_at or datetime.max.replace(tzinfo=timezone.utc), agent.agent_id)
 
 
 def _read_agents(panes: tuple[PaneTarget, ...], records: Iterable[object], now: datetime | None = None, *, request_id: str | None = None) -> tuple[AgentEntry, ...]:
@@ -309,8 +323,12 @@ def _read_agents(panes: tuple[PaneTarget, ...], records: Iterable[object], now: 
         record_count += 1
         if entry := _parse_agent(payload, panes, clock, counts):
             agents.append(entry)
-    diagnostics.log("discovery.agents_parsed", request_id=request_id, record_count=record_count, accepted_count=len(agents), rejected_count=record_count - len(agents), reasons=counts)
-    return tuple(sorted(agents, key=_agent_sort_key))
+    owners: dict[PaneTarget, AgentEntry] = {}
+    for entry in agents:
+        if (owner := owners.get(entry.pane_target)) is None or _pane_owner_key(entry) < _pane_owner_key(owner):
+            owners[entry.pane_target] = entry
+    diagnostics.log("discovery.agents_parsed", request_id=request_id, record_count=record_count, accepted_count=len(agents), rejected_count=record_count - len(agents), collapsed_count=len(agents) - len(owners), reasons=counts)
+    return tuple(sorted(owners.values(), key=_agent_sort_key))
 
 
 def _read_local_agents(panes: tuple[PaneTarget, ...], *, request_id: str | None = None) -> tuple[AgentEntry, ...]:

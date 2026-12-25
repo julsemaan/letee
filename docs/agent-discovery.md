@@ -98,4 +98,6 @@ Letee reads status files from these locations, in order:
 
 It accepts running agents updated within 60 seconds and matches each record to its exact tmux socket and pane ID. Only agents inside tracked sessions appear. Press `C-s a` to open the Agents view.
 
+When several agents report the same pane, such as subagents running inside a parent agent, letee shows the one that started first. This needs agent-status plugins 0.1.38 or later, so update the plugins you already have installed.
+
 For agent states, ordering, alerts, exact-pane navigation, and termination, see the [agent reference](https://github.com/julsemaan/letee/blob/main/docs/agents.md).
